@@ -83,7 +83,8 @@ letöltött fájlokhoz és a félkész `.part` darabokhoz egyik sem nyúl. Mindk
 | megvan, de sérült vagy csonka | ki van pipálva → újratöltendő |
 | megvan és ép | lekerül róla a pipa, „kész" státuszt kap |
 
-Ha egy ép fájlt kézzel mégis kipipálsz, az Indításnál rákérdez: **Igen / Nem / Összes**.
+Ha egy ép fájlt kézzel mégis kipipálsz, az Indításnál rákérdez: **Igen / Nem / Összes /
+Egyik sem** (az utolsó kettő a többi ilyen fájlra is érvényes).
 
 **Menet közben állítható szálszám.** A léptető átállítása azonnal hat. Csökkentéskor a fölös
 szálak befejezik a folyamatban lévő fájlt, és csak utána lépnek ki — így letöltött bájt nem
@@ -97,7 +98,9 @@ python letolto.py --no-gui -o ./letoltesek      # csak a félbemaradtak folytat�
 ```
 
 Kapcsolók: `--html`, `--any-host`, `--ignore-robots`, `--robots-5xx-stop`,
-`--meglevo {kihagyás,méret-ellenőrzés,újratöltés}`, `-t/--threads`, `-d/--depth`.
+`--meglevo {kihagyás,méret-ellenőrzés,újratöltés}`, `-t/--threads` (1–32), `-d/--depth` (0–8).
+Kilépési kód: 0 = rendben, 1 = volt hibás fájl, 2 = hibás kapcsoló, 130 = Ctrl+C-vel
+megszakítva (a félkész állapot ilyenkor is mentődik).
 
 ---
 
@@ -138,15 +141,18 @@ python tests/test_windows.py       python tests/test_gui_valogatas.py
 python tests/test_gui_szinkron.py  python tests/test_robots.py
 python tests/test_naplo.py         python tests/test_gui_robots.py
 python tests/test_hatekonysag.py   python tests/test_gui_todo.py
-python tests/test_konyveles.py
+python tests/test_konyveles.py     python tests/test_javitasok.py
+python tests/test_gui_javitasok.py
 ```
 
 Minden feltöltésnél GitHub Actions is lefuttatja őket, **Linuxon és Windowson**, Python 3.11
-és 3.13 alatt, a `ruff` és a szigorú `mypy` mellé (`.github/workflows/ellenorzes.yml`).
+és 3.14 alatt, a `ruff` és a szigorú `mypy` mellé (`.github/workflows/ellenorzes.yml`).
 
-Jelenlegi állás: **510 teszt, mind sikeres** – Linuxon és Windowson egyaránt (a Windows-ág
-első futásai három valódi, Linuxot feltételező tesztbeli hibát hoztak felszínre, lásd a
-jegyzőkönyv 10. pontját). A GUI-tesztek valódi ablakot nyitnak.
+Jelenlegi állás: **563 ellenőrzés 19 szkriptben, mind sikeres** Linuxon; a Windows-ágat a CI
+futtatja (az első Windows-futások három valódi, Linuxot feltételező tesztbeli hibát hoztak
+felszínre, lásd a jegyzőkönyv 10. pontját). A 2.1-es javítások regressziós tesztjei a
+`tests/test_javitasok.py`-ban és a `tests/test_gui_javitasok.py`-ban vannak. A GUI-tesztek
+valódi ablakot nyitnak.
 A `tests/TESZTJEGYZOKONYV.md` tartalmazza a mérési eredményeket és az ismert korlátokat.
 
 ---

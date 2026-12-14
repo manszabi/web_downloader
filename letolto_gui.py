@@ -16,6 +16,7 @@ import threading
 import tkinter as tk
 from collections.abc import Iterable
 from contextlib import suppress
+from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
@@ -42,8 +43,21 @@ ALAPERTEK: dict[str, object] = {
 }
 
 
+@dataclass(frozen=True, slots=True)
+class _ManagerEvent:
+    """Egy letöltéskezelő eseménye, a forrásával együtt (lásd App.manager)."""
+
+    source: core.DownloadManager
+    payload: object
+
+
 class OverwriteDialog(tk.Toplevel):
-    """Rákérdezés egy meglévő, ép fájl felülírására: Igen / Nem / Összes."""
+    """Rákérdezés egy meglévő, ép fájl felülírására: Igen / Nem / Összes / Egyik sem.
+
+    A ``result`` lehetséges értékei: "igen", "nem", "osszes" (a többire is
+    igen) és "egyiksem" (a többire is nem) - az utóbbi nélkül száz kijelölt, ép
+    fájlnál százszor kellett volna a "Nem"-re kattintani.
+    """
 
     def __init__(self, parent: tk.Tk, path: str, remaining: int) -> None:
         super().__init__(parent)
@@ -60,12 +74,15 @@ class OverwriteDialog(tk.Toplevel):
         ttk.Label(body, text="Felülírjam?").pack(anchor="w")
         if remaining > 1:
             ttk.Label(body, text=f"(még {remaining - 1} ilyen fájl van kijelölve - "
-                                 f"az Összes ezekre is igent mond)",
+                                 f"az Összes ezekre is igent, az Egyik sem nemet mond)",
                       foreground="#555").pack(anchor="w", pady=(4, 0))
 
         row = ttk.Frame(body)
         row.pack(fill="x", pady=(12, 0))
-        for text, value in (("Igen", "igen"), ("Nem", "nem"), ("Összes", "osszes")):
+        choices = [("Igen", "igen"), ("Nem", "nem"), ("Összes", "osszes")]
+        if remaining > 1:
+            choices.append(("Egyik sem", "egyiksem"))
+        for text, value in reversed(choices):            # jobbról balra: Igen elöl
             ttk.Button(row, text=text, width=10,
                        command=partial(self._choose, value)).pack(side="right", padx=4)
 
@@ -84,6 +101,7 @@ class OverwriteDialog(tk.Toplevel):
             self.grab_release()
         self.destroy()
 
+
 class App(tk.Tk):
     def __init__(self) -> None:
         super().__init__()
@@ -93,7 +111,7 @@ class App(tk.Tk):
         self.geometry(f"{int(1040 * self.scale)}x{int(740 * self.scale)}")
         self.minsize(int(900 * self.scale), int(620 * self.scale))
         self.events: queue.Queue[tuple[str, object]] = queue.Queue()
-        self.manager: core.DownloadManager | None = None
+        self._manager: core.DownloadManager | None = None
         self.scan_stop = threading.Event()
         self.scanning = False
         # url -> a táblázat egy sorának cellái (a COLUMNS sorrendjében)
@@ -123,6 +141,53 @@ class App(tk.Tk):
         self._autoload_job = self.after(200, self._autoload_state)
         self.protocol("WM_DELETE_WINDOW", self._on_close)
 
+    # -- a letöltéskezelő ------------------------------------------------
+    @property
+    def manager(self) -> core.DownloadManager | None:
+        return self._manager
+
+    @manager.setter
+    def manager(self, value: core.DownloadManager | None) -> None:
+        """Kezelőcsere: a régi kezelő még úton lévő eseményei ne keveredjenek be.
+
+        A lezárt kezelő munkásszálai a ``close()`` után is küldhetnek még egy-egy
+        "item" vagy "finished" eseményt; ezek a sorból az új kezelő sorai közé
+        kerültek volna (a régi mappa fájljai az új listában), és a "finished" a
+        gombokat is visszaállította volna egy épp futó új letöltés alatt. A
+        kezelő saját visszahívása ezért megjelöli az eseményeit, és csak az
+        aktuális kezelőé jut át.
+        """
+        self._manager = value
+        self._pending_rows.clear()
+
+    def _new_manager(self, outdir: Path, threads: int) -> core.DownloadManager:
+        manager = core.DownloadManager(outdir, threads)
+        manager.on_event = partial(self._on_manager_event, manager)
+        self.manager = manager
+        return manager
+
+    def _on_manager_event(self, source: core.DownloadManager, kind: str,
+                          payload: object) -> None:
+        """Háttérszálakból hívódik: a forrás kezelővel együtt tesszük sorba."""
+        self.events.put((kind, _ManagerEvent(source, payload)))
+
+    def _int_setting(self, var: tk.IntVar, name: str, low: int, high: int) -> int | None:
+        """Egész értékű mező kiolvasása; hibás tartalomnál üzenet és None.
+
+        A Spinboxba bármi begépelhető: a ``get()`` ilyenkor ``TclError``-t dob,
+        ami a gomb eseménykezelőjéből kiszökve csak a konzolon látszott, a
+        felhasználó pedig azt tapasztalta, hogy a gomb nem csinál semmit.
+        """
+        try:
+            value = var.get()
+        except (tk.TclError, ValueError):
+            value = None
+        if value is None or not low <= value <= high:
+            messagebox.showerror("Hiba", f"A(z) {name} mezőbe {low} és {high} "
+                                         "közötti egész szám kell.", parent=self)
+            return None
+        return value
+
     # -- beállítások megjegyzése -------------------------------------
     def _display_scale(self) -> float:
         """A kijelző nagyítása (1.0 = 96 DPI). Windows 11-en gyakori az 1.25-1.5."""
@@ -150,6 +215,8 @@ class App(tk.Tk):
             saved = json.loads(core.SETTINGS_FILE.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             return
+        if not isinstance(saved, dict):      # kézzel szerkesztett, hibás fájl
+            return
         for name, var in self._settings_vars().items():
             if name in saved:
                 with suppress(tk.TclError, ValueError):
@@ -163,8 +230,16 @@ class App(tk.Tk):
     def _save_settings(self) -> None:
         # A tkinter alaposztályának get()-je a típusleírásokban jelöletlen, ezért
         # kell ide a mentesítés; a konkrét változók (StringVar stb.) tipizáltak.
-        data = {name: var.get()      # type: ignore[no-untyped-call]
-                for name, var in self._settings_vars().items()}
+        #
+        # Változónként olvasunk: egy félkész számmező (pl. "abc" a Szálak
+        # mezőben) TclError-t dob, ami korábban az ablak bezárását is megakasztotta,
+        # mert a _on_close() itt elszállt. A hibás mező helyett a gyári érték megy.
+        data: dict[str, object] = {}
+        for name, var in self._settings_vars().items():
+            try:
+                data[name] = var.get()      # type: ignore[no-untyped-call]
+            except (tk.TclError, ValueError):
+                data[name] = ALAPERTEK[name]
         # Ugyanaz a minta, mint az állapotfájlnál: előbb ideiglenes fájlba írunk,
         # és csak a kész tartalom lép a régi helyére. Így áramszünet vagy
         # összeomlás esetén sem marad csonka, olvashatatlan beállításfájl.
@@ -209,11 +284,15 @@ class App(tk.Tk):
         raw = self.v_dir.get().strip()
         if not raw:
             return
-        outdir = Path(raw).expanduser()
+        outdir = Path(raw).expanduser().absolute()
         # Szándékosan nem hozunk létre könyvtárat: csak meglévő munkát olvasunk be.
         if not (outdir / core.STATE_FILE).is_file():
             return
         if self.manager is not None and self.manager.outdir == outdir:
+            return
+        # Futó átvizsgálás vagy ellenőrzés alatt sem cserélhető a kezelő: azok a
+        # régi kezelő HTTP-kliensét használják, amit a close() lezárna alóluk.
+        if self.scanning:
             return
         if self.manager is not None:
             # Futó letöltés alatt a mezőbe gépelés nem szakíthatja félbe a munkát:
@@ -222,10 +301,14 @@ class App(tk.Tk):
             if self.manager.running:
                 return
             self.manager.close()
-        self.manager = core.DownloadManager(outdir, self.v_threads.get(), on_event=self._on_event)
-        self.manager.load_state()
-        unfinished = len(self.manager.pending())
-        partial = sum(1 for i in self.manager.snapshot()
+        try:
+            threads = max(1, min(int(self.v_threads.get()), core.MAX_THREADS))
+        except (tk.TclError, ValueError):
+            threads = int(str(ALAPERTEK["threads"]))
+        manager = self._new_manager(outdir, threads)
+        manager.load_state()
+        unfinished = len(manager.pending())
+        partial = sum(1 for i in manager.snapshot()
                       if i.done and i.status != core.Status.DONE)
         if unfinished:
             self._write_log(f"Korábbi munka található: {unfinished} befejezetlen fájl "
@@ -233,7 +316,7 @@ class App(tk.Tk):
             self.v_status.set(f"{unfinished} befejezetlen letöltés folytatható - "
                               f"nyomd meg az Indítás gombot.")
         else:
-            self._write_log(f"A célkönyvtárban {len(self.manager.items)} korábbi "
+            self._write_log(f"A célkönyvtárban {len(manager.items)} korábbi "
                             f"letöltés található, mind kész.")
 
     # -- felépítés ---------------------------------------------------
@@ -275,7 +358,7 @@ class App(tk.Tk):
 
         label("Mélység:", 4, 0)
         self.v_depth = tk.IntVar(value=int(str(ALAPERTEK["depth"])))
-        ttk.Spinbox(box, from_=0, to=8, width=5, textvariable=self.v_depth).grid(
+        ttk.Spinbox(box, from_=0, to=core.MAX_DEPTH, width=5, textvariable=self.v_depth).grid(
             row=4, column=1, sticky="w", padx=4)
 
         label("Szálak:", 4, 3)
@@ -417,12 +500,14 @@ class App(tk.Tk):
         self.log.configure(state="disabled")
 
     def _browse(self) -> None:
-        chosen = filedialog.askdirectory(initialdir=self.v_dir.get() or str(Path.home()))
+        raw = self.v_dir.get().strip()
+        chosen = filedialog.askdirectory(
+            initialdir=str(Path(raw).expanduser()) if raw else str(Path.home()))
         if chosen:
             self.v_dir.set(chosen)
 
     def _open_dir(self) -> None:
-        target = Path(self.v_dir.get())
+        target = Path(self.v_dir.get().strip()).expanduser()   # a "~" itt is érvényes
         if target.is_dir():
             core.open_in_file_manager(target)
         else:
@@ -496,41 +581,62 @@ class App(tk.Tk):
         if not raw:
             messagebox.showerror("Hiba", "Adj meg egy célkönyvtárat!")
             return None
-        outdir = Path(raw).expanduser()
+        threads = self._int_setting(self.v_threads, "Szálak", 1, core.MAX_THREADS)
+        if threads is None:
+            return None
+        outdir = Path(raw).expanduser().absolute()
+        changed = self.manager is None or self.manager.outdir != outdir
+        if changed and self.scanning:
+            # Az átvizsgálás és az ellenőrzés a jelenlegi kezelő kliensét
+            # használja: a close() alóluk zárná le, és a találatok rossz mappába
+            # kerülnének. Az Enter az URL-mezőben a szürke gomb mellett is ide jut.
+            messagebox.showinfo("Átvizsgálás folyamatban",
+                                "A célkönyvtár az átvizsgálás végéig nem váltható. "
+                                "Várd meg, vagy szakítsd meg az átvizsgálást.", parent=self)
+            return None
         try:
             outdir.mkdir(parents=True, exist_ok=True)
         except OSError as exc:
             messagebox.showerror("Hiba", f"A könyvtár nem hozható létre:\n{exc}")
             return None
-        if self.manager is None or self.manager.outdir != outdir:
+        if self.manager is None or changed:
             if self.manager is not None:
                 if self.manager.running:      # ne csak úgy abbamaradjon: legyen nyoma
                     self._write_log("A célkönyvtár megváltozott, az előző letöltés "
                                     f"leáll: {self.manager.outdir}")
                 self.manager.close()
-            self.manager = core.DownloadManager(outdir, self.v_threads.get(),
-                                           on_event=self._on_event)
-            self.manager.load_state()
-        self.manager.set_threads(self.v_threads.get())
+            self._new_manager(outdir, threads).load_state()
+        assert self.manager is not None
+        self.manager.set_threads(threads)
         return self.manager
 
     def _on_event(self, kind: str, payload: object) -> None:
-        """Háttérszálakból hívódik - csak sorba tesszük, a GUI-t nem érintjük."""
+        """Háttérszálakból hívódik - csak sorba tesszük, a GUI-t nem érintjük.
+
+        A kezelőhöz nem kötött események (átvizsgálás, ellenőrzés) útja.
+        """
         self.events.put((kind, payload))
 
     # -- műveletek ----------------------------------------------------
     def _scan(self) -> None:
-        manager = self._ensure_manager()
-        if manager is None or self.scanning:
+        # Előbb a futó átvizsgálás: az Enter az URL-mezőben a szürke gomb
+        # mellett is ide jut, és a kezelőt sem szabad alóla kicserélni.
+        if self.scanning:
             return
         url = self.v_url.get().strip()
         if not url.startswith(("http://", "https://")):
             messagebox.showerror("Hiba", "Érvényes http(s) URL szükséges.")
             return
-        cfg = core.ScanConfig(root=url, depth=self.v_depth.get(),
-                         same_host=self.v_same.get(),
-                         respect_robots=self.v_robots.get(),
-                         stop_on_robots_error=self.v_robots5xx.get())
+        depth = self._int_setting(self.v_depth, "Mélység", 0, core.MAX_DEPTH)
+        if depth is None:
+            return
+        manager = self._ensure_manager()
+        if manager is None:
+            return
+        cfg = core.ScanConfig(root=url, depth=depth,
+                              same_host=self.v_same.get(),
+                              respect_robots=self.v_robots.get(),
+                              stop_on_robots_error=self.v_robots5xx.get())
         self.scanning = True
         self.scan_stop.clear()
         self.b_scan.configure(state="disabled")
@@ -539,7 +645,7 @@ class App(tk.Tk):
 
         def work() -> None:
             scanner = core.Scanner(cfg, manager.client,
-                              lambda m: self.events.put(("log", m)), self.scan_stop)
+                                   lambda m: self.events.put(("log", m)), self.scan_stop)
             try:
                 found = scanner.run()
             except Exception as exc:
@@ -582,7 +688,7 @@ class App(tk.Tk):
             return
         answer = ""
         for index, item in enumerate(candidates):
-            if answer != "osszes":
+            if answer not in ("osszes", "egyiksem"):
                 answer = self.overwrite_dialog(self, item.path,
                                                len(candidates) - index).result
             if answer in ("igen", "osszes"):
@@ -652,6 +758,12 @@ class App(tk.Tk):
         try:
             for _ in range(core.UI_BATCH):           # egy körben korlátozott adag
                 kind, payload = self.events.get_nowait()
+                if isinstance(payload, _ManagerEvent):
+                    if payload.source is not self.manager:   # lecserélt kezelő maradéka
+                        if kind == "log":        # a naplóban azért maradjon nyoma
+                            self._write_log(str(payload.payload))
+                        continue
+                    payload = payload.payload
                 self._handle_event(kind, payload)
         except queue.Empty:
             pass
@@ -685,6 +797,7 @@ class App(tk.Tk):
         if reset:
             self.tree.delete(*self.tree.get_children())
             self._known_rows.clear()
+            self._pending_rows.clear()       # a régi lista függő sorai se jöjjenek vissza
         for item in items:
             self._queue_row(item)
         if reset and items:
@@ -732,9 +845,10 @@ class App(tk.Tk):
     def _toggle_files(self, urls: Iterable[str]) -> None:
         """A megadott sorok pipájának átváltása.
 
-        Kötegelve: a set_selected() minden hívása újraszámolja az összesítőt, ami
-        a teljes lista végigjárása. Elemenként hívva ezer kijelölt sor húszezres
-        listánál másodpercekre megfagyasztotta a felületet (mérve: 4,4 s -> 4,6 ms).
+        Kötegelve: irányonként egyetlen set_selected() hívás, így a könyvelés
+        zárját és az állapot "piszkos" jelzését is csak egyszer kell kezelni. (Egy
+        korábbi változatban minden hívás a teljes listát számolta újra; elemenként
+        hívva ezer sor húszezres listánál másodpercekig fagyasztott: 4,4 s -> 4,6 ms.)
         """
         manager = self.manager
         if manager is None:
@@ -900,10 +1014,9 @@ class App(tk.Tk):
         self._apply_ext_selection(changes)
 
     def _on_scanned(self, result: core.ScanResult) -> None:
-        self.scanning = False
-        self.b_scan.configure(state="normal")
         groups = result.by_extension()
         if self.manager is None:
+            self._scan_finished()
             return
         wanted = core.parse_ext_filter(self.v_ext.get())
         # A csoportosítás minden találatot végigjár; a matching_extensions() még
@@ -940,6 +1053,7 @@ class App(tk.Tk):
         """Háttérben ellenőrzi, mi van már meg épen, és leveszi róla a pipát."""
         manager = self.manager
         if manager is None:
+            self._scan_finished()
             return
         items = manager.snapshot()
 
@@ -992,6 +1106,7 @@ class App(tk.Tk):
         """Ép fájl -> pipa le; hiányzó vagy sérült -> pipa fel."""
         manager = self.manager
         if manager is None:
+            self._scan_finished()
             return
         intact, broken = payload
         for url in intact:
@@ -1013,8 +1128,20 @@ class App(tk.Tk):
             self._write_log(f"Ellenőrzés kész: {len(intact)} fájl már megvan épen "
                             f"(pipa levéve), {len(broken)} sérült vagy hiányos.")
         self.v_status.set(f"{waiting} fájl letöltésre kijelölve.")
-        self.b_scan_stop.configure(state="disabled")     # a bejárást követő lépés is kész
+        self._scan_finished()                # a bejárást követő lépés is kész
         self._update_count()
+
+    def _scan_finished(self) -> None:
+        """Az átvizsgálás a rá következő ellenőrzéssel együtt véget ért.
+
+        A "foglalt" állapot az ellenőrzés végéig tart: ha az Átvizsgálás gomb már
+        a bejárás után újra élt, egy második átvizsgálás az első ellenőrzésével
+        párhuzamosan futott, és az első vége a második megszakító gombját is
+        kiszürkítette.
+        """
+        self.scanning = False
+        self.b_scan.configure(state="normal")
+        self.b_scan_stop.configure(state="disabled")
 
     def _checked_labels(self) -> set[str]:
         return {name for name, var in self._ext_vars.items() if var.get()}

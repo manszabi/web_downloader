@@ -25,8 +25,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.11"        # a program alsó határa
           cache: pip
@@ -47,10 +47,10 @@ jobs:
       fail-fast: false                  # a Windows-hiba ne rejtse el a Linuxosat
       matrix:
         os: [ubuntu-latest, windows-latest]
-        python: ["3.11", "3.13"]        # az alsó határ és a legfrissebb
+        python: ["3.11", "3.14"]        # az alsó határ és a legfrissebb
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: ${{ matrix.python }}
           cache: pip

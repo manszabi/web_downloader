@@ -382,3 +382,48 @@ Windowson, Python 3.11 és 3.13 alatt.
 
 A csomag mostantól **510 ellenőrzés** (a 467 mellé az új `test_konyveles.py` 43 pontja),
 `ruff` és szigorú `mypy` továbbra is tisztán fut.
+
+## 13. Hibakeresés, következetesség, korszerűsítés (2.1, 2026-12)
+
+Teljes kódátnézés a mag és a felület minden ágán. A javítások regressziós tesztjei:
+`tests/test_javitasok.py` (ablak nélkül, 34 pont) és `tests/test_gui_javitasok.py`
+(valódi ablakkal, 19 pont). Mindkettőt a régi kódon is lefuttattuk: a régi mag 15, a régi
+felület már az első ponton (`TclError`) elbukik.
+
+**Valódi hibák**
+
+| # | Hiba | Következmény | Javítás |
+|---|---|---|---|
+| 1 | A `/docs/` cím fájlneve `docs` lett | `--html` mellett a `/docs/a.pdf` nem fért el (ugyanaz a név fájl és mappa is) | perjelre végződő cím → `docs/index.html`, mint a wgetnél |
+| 2 | A kezdőlap átirányítása másik gépnévre (`http://pelda.hu` → `https://www.pelda.hu`) | az „azonos domain" szűrő az **összes** hivatkozást eldobta, üres találati lista | az átirányítás célja is saját gépnév; a gépnév kis-/nagybetűre érzéketlen |
+| 3 | A 404-es vagy elérhetetlen lap fájlként került a listára | egy biztosan elbukó „letöltendő" sor | csak a nem HTML válasz fájl, a hiba csak naplóüzenet |
+| 4 | `image/svg+xml` (és minden `…xml`) lapnak számított | az SVG a „html" csoportba került | csak a `html` tartalomtípus lap |
+| 5 | Az állapotfájl `path` mezője lehetett `../…` vagy abszolút út | a célmappával utazó (más gépről jött) állapotfájl a célkönyvtáron **kívül** írhatott felül fájlt | `is_safe_relpath()`; a gyanús utat a címből képezzük újra |
+| 6 | Nem szótár bejegyzés vagy rossz típusú mező az állapotfájlban | `AttributeError`, a betöltés elszállt; szám címke a szűrésnél szállt volna el | típusellenőrzés, a hibás bejegyzés kimarad |
+| 7 | `StateStore.save`: a „piszkos" jelzés az írás *után* törlődött | az írás alatt érkező változás jelzése elveszett | a jelzés a pillanatkép előtt törlődik, hiba esetén visszaáll |
+| 8 | Felület: „abc" a Szálak mezőben | a gombok némán nem csináltak semmit, és **az ablak nem zárult be** (`_save_settings` elszállt) | `_int_setting()` üzenettel; mentéskor a hibás mező helyett a gyári érték |
+| 9 | Felület: az átvizsgálás „foglalt" állapota a bejárás végén véget ért | a második átvizsgálás párhuzamosan futott az első ellenőrzésével, és az első vége kiszürkítette a második megszakító gombját | a foglaltság az ellenőrzés végéig tart (`_scan_finished`) |
+| 10 | Felület: Enter az URL-mezőben vagy célkönyvtár-gépelés átvizsgálás közben | a `close()` a futó átvizsgálás alól zárta le a HTTP-klienst | átvizsgálás alatt a kezelő nem cserélhető, üzenet jelzi |
+| 11 | Felület: a lecserélt kezelő késve érkező eseményei | a régi mappa sorai az új listában; a régi „finished" visszaállította a gombokat | a kezelő eseményei a forrásukkal együtt utaznak, a régieké csak a naplóba kerül |
+| 12 | Parancssor: Ctrl+C az átvizsgálás közben | nyomkövetés, mentés nélkül | rendezett kilépés, 130-as kód; `-t`/`-d`/URL ellenőrzése már az argparse-ban |
+
+**Kisebb javítások:** a 206-os válasz `Content-Range` kezdetét is ellenőrizzük. A régi kód
+ezt a csonkasági ellenőrzéssel elkapta, de csak két fölösleges újrapróbálkozás után, így a
+hibás tartomány most azonnal teljes újratöltést vált ki. A 416-os ág nem nyúl nem létező
+`.part`-hoz. Csak az első `<base href>` érvényes. A hivatkozások körüli szóközök levágva. A
+robots-minták `re.DOTALL`-lal futnak. A `~` a *Mappa megnyitása* és a *Tallózás* gombnál is
+érvényes. A célkönyvtár abszolút úttal kerül a kezelőbe, így a Windows úthossz-korlátja a
+valódi útra számol. Az „Egyik sem" válasz a felülírási kérdésben.
+
+**Következetesség:** a User-Agent a valódi projektoldalra mutat (`example.invalid` helyett).
+A `HASZNALAT.md` a `letolto_gui.py`-t is felsorolja a szükséges fájlok közt. Az
+`inditas.bat` a `requirements.txt`-ből telepít, így a verzió-alsó határ is érvényes. Egy
+docstring a már nem létező teljes újraszámolásra hivatkozott. A mélység felső határa
+(`MAX_DEPTH`) a felületen és a parancssorban is ugyanaz.
+
+**Korszerűsítés:** `actions/checkout@v5`, `actions/setup-python@v6`; a CI-mátrix felső
+Python-verziója 3.14 (classifier is); a ruff az importsorrendet is ellenőrzi (`I`). A verzió
+2.1.
+
+A csomag mostantól **563 ellenőrzés** (az 510 mellé a két új szkript 34 + 19 pontja), mind
+sikeres Linuxon (Python 3.12, Xvfb); `ruff` és szigorú `mypy` tiszta.
