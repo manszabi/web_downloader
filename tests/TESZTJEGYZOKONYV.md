@@ -424,3 +424,6 @@ docstring a már nem létező teljes újraszámolásra hivatkozott. A mélység 
 **Korszerűsítés:** `actions/checkout@v5`, `actions/setup-python@v6`; a CI-mátrix felső
 Python-verziója 3.14 (classifier is); a ruff az importsorrendet is ellenőrzi (`I`). A verzió
 2.1.
+
+A csomag mostantól **563 ellenőrzés** (az 510 mellé a két új szkript 34 + 19 pontja), mind
+sikeres Linuxon (Python 3.12, Xvfb); `ruff` és szigorú `mypy` tiszta.

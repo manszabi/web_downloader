@@ -134,6 +134,7 @@ python tests/test_gui_szinkron.py   python tests/test_robots.py
 python tests/test_naplo.py          python tests/test_gui_robots.py
 python tests/test_hatekonysag.py    python tests/test_gui_todo.py
 python tests/test_konyveles.py      python tests/test_javitasok.py
+python tests/test_gui_javitasok.py
 ```
 
 A GUI-tesztek valódi ablakot nyitnak. A `testsrv.py` a tesztekhez tartozó helyi

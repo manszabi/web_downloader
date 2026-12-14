@@ -142,15 +142,17 @@ python tests/test_gui_szinkron.py  python tests/test_robots.py
 python tests/test_naplo.py         python tests/test_gui_robots.py
 python tests/test_hatekonysag.py   python tests/test_gui_todo.py
 python tests/test_konyveles.py     python tests/test_javitasok.py
+python tests/test_gui_javitasok.py
 ```
 
 Minden feltöltésnél GitHub Actions is lefuttatja őket, **Linuxon és Windowson**, Python 3.11
 és 3.14 alatt, a `ruff` és a szigorú `mypy` mellé (`.github/workflows/ellenorzes.yml`).
 
-Jelenlegi állás: **18 tesztszkript, mind sikeres** – Linuxon és Windowson egyaránt (a
-Windows-ág első futásai három valódi, Linuxot feltételező tesztbeli hibát hoztak felszínre,
-lásd a jegyzőkönyv 10. pontját). A 2.1-es javítások regressziós tesztjei a
-`tests/test_javitasok.py`-ban vannak. A GUI-tesztek valódi ablakot nyitnak.
+Jelenlegi állás: **563 ellenőrzés 19 szkriptben, mind sikeres** Linuxon; a Windows-ágat a CI
+futtatja (az első Windows-futások három valódi, Linuxot feltételező tesztbeli hibát hoztak
+felszínre, lásd a jegyzőkönyv 10. pontját). A 2.1-es javítások regressziós tesztjei a
+`tests/test_javitasok.py`-ban és a `tests/test_gui_javitasok.py`-ban vannak. A GUI-tesztek
+valódi ablakot nyitnak.
 A `tests/TESZTJEGYZOKONYV.md` tartalmazza a mérési eredményeket és az ismert korlátokat.
 
 ---
