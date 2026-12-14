@@ -10,9 +10,10 @@ title Weboldal-letolto
 cd /d "%~dp0"
 
 set "SCRIPT=letolto.py"
+set "GUI=letolto_gui.py"
+set "REQS=requirements.txt"
 set "VENVDIR=.venv"
 set "PIPOPT="
-set "NEEDED=httpx"
 
 echo ===============================================
 echo   Weboldal-letolto - inditas
@@ -23,6 +24,11 @@ rem --- 1. A Python szkript megvan-e? --------------------------------
 if not exist "%SCRIPT%" (
     echo [HIBA] Nem talalhato: %SCRIPT%
     echo Tedd ezt a .bat fajlt a letolto.py melle, ugyanabba a mappaba.
+    goto :fail
+)
+if not exist "%GUI%" (
+    echo [HIBA] Nem talalhato: %GUI%
+    echo A grafikus felulethez a letolto_gui.py is kell a letolto.py melle.
     goto :fail
 )
 
@@ -74,11 +80,16 @@ rem  Csak a httpx kell. A tkinter a Python resze (Windowson alapbol
 rem  telepitve), a HTML-elemzest a szabvanykonyvtar vegzi.
 %PYCMD% -c "import httpx, tkinter" >nul 2>&1
 if errorlevel 1 (
-    echo [..] Hianyzo fuggoseg telepitese: %NEEDED%
+    echo [..] Hianyzo fuggoseg telepitese ^(httpx^)
     echo      ^(ez az elso inditasnal par percig tarthat^)
     echo.
     %PYCMD% -m pip install --upgrade pip %PIPOPT% >nul 2>&1
-    %PYCMD% -m pip install %PIPOPT% %NEEDED%
+    rem  A verzio-also hatar a requirements.txt-ben el, ugyanaz, mint a pyproject.toml-ban.
+    if exist "%REQS%" (
+        %PYCMD% -m pip install %PIPOPT% -r "%REQS%"
+    ) else (
+        %PYCMD% -m pip install %PIPOPT% "httpx>=0.28"
+    )
     if errorlevel 1 (
         echo.
         echo [HIBA] A telepites nem sikerult.

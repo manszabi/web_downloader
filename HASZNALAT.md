@@ -2,7 +2,8 @@
 
 ## Telepítés és indítás (Windows)
 
-Tedd az `inditas.bat` és a `letolto.py` fájlt egy mappába, és kattints duplán a `.bat`-ra.
+Tedd az `inditas.bat`, a `letolto.py`, a `letolto_gui.py` és a `requirements.txt` fájlt egy
+mappába (vagy töltsd le az egész repót), és kattints duplán a `.bat`-ra.
 Az első indításkor létrehoz egy `.venv` mappát, és telepíti az egyetlen függőséget (`httpx`).
 Python 3.11 vagy újabb szükséges.
 
@@ -30,8 +31,9 @@ Más rendszeren: `pip install httpx`, majd `python letolto.py`.
 | megvan, de sérült vagy csonka | ki van pipálva → újratöltendő |
 | megvan és ép | **lekerül róla a pipa**, „kész" státuszt kap |
 
-Ha egy ép fájlt kézzel mégis kipipálsz, az Indításnál rákérdez: **Igen / Nem / Összes**.
-Az „Összes" a többi ilyen fájlra is igent mond, és nem kérdez újra.
+Ha egy ép fájlt kézzel mégis kipipálsz, az Indításnál rákérdez: **Igen / Nem / Összes /
+Egyik sem**. Az „Összes" a többi ilyen fájlra is igent, az „Egyik sem" nemet mond, és egyik
+sem kérdez újra.
 
 ### Kiterjesztések mező és HTML
 
@@ -59,7 +61,9 @@ Ebben a fájlban őrződik az URL, a célkönyvtár, a kiterjesztés-szűrő, a 
 
 ### Egyéb beállítások
 
-* **Mélység** – 0: csak a megadott oldal linkjei; 1 vagy több: al-oldalak bejárása is.
+* **Mélység** – 0: csak a megadott oldal linkjei; 1–8: al-oldalak bejárása is. Ha a
+  kezdőlap átirányít (pl. `http://pelda.hu` → `https://www.pelda.hu`), az „azonos domain"
+  az átirányítás célját is sajátnak tekinti.
 * **Szálak** – letöltés közben is állítható, azonnal hat. Csökkentéskor a futó fájlok
   befejeződnek, csak utána lép ki a fölös szál.
 * **Meglévő fájl** – *kihagyás* / *méret-ellenőrzés* (alapértelmezett) / *újratöltés*.
@@ -129,7 +133,7 @@ python tests/test_windows.py        python tests/test_gui_valogatas.py
 python tests/test_gui_szinkron.py   python tests/test_robots.py
 python tests/test_naplo.py          python tests/test_gui_robots.py
 python tests/test_hatekonysag.py    python tests/test_gui_todo.py
-python tests/test_konyveles.py
+python tests/test_konyveles.py      python tests/test_javitasok.py
 ```
 
 A GUI-tesztek valódi ablakot nyitnak. A `testsrv.py` a tesztekhez tartozó helyi
