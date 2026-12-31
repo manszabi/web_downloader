@@ -1,6 +1,6 @@
 @echo off
 rem ===================================================================
-rem  Weboldal-letolto inditasa Windows alatt (v2)
+rem  Weboldal-letolto inditasa Windows alatt (v3)
 rem  A fajl szandekosan ekezet nelkuli (tiszta ASCII), hogy a cmd.exe
 rem  kodlapjatol fuggetlenul mindig helyesen jelenjen meg.
 rem  Sorvegek: CRLF
@@ -60,21 +60,27 @@ for /f "delims=" %%v in ('%PYLAUNCH% -c "import sys;print(sys.version.split()[0]
 echo [OK] Python %PYVER% megtalalva.
 
 rem --- 3. Virtualis kornyezet ---------------------------------------
-if not exist "%VENVDIR%\Scripts\python.exe" (
-    echo [..] Virtualis kornyezet letrehozasa a .venv mappaban ^(egyszeri^)...
-    %PYLAUNCH% -m venv "%VENVDIR%"
-)
-
+rem  Nem eleg, hogy a .venv python.exe-je megvan: az csak tovabbhiv az eredeti
+rem  Pythonra, es nem indul, ha azt azota lecserelted vagy eltavolitottad. A
+rem  felbemaradt letrehozas utan pedig a pip hianyzik. Ilyenkor ujraepitjuk.
 set PYCMD="%CD%\%VENVDIR%\Scripts\python.exe"
-if not exist %PYCMD% (
-    echo [FIGYELEM] A virtualis kornyezet nem jott letre.
-    echo            A rendszer-Pythont hasznalom, --user telepitessel.
-    set PYCMD=%PYLAUNCH%
-    set "PIPOPT=--user"
-) else (
-    echo [OK] Virtualis kornyezet keszen all.
-)
+%PYCMD% -c "import pip" >nul 2>&1
+if "%ERRORLEVEL%"=="0" goto :venv_kesz
+if exist %PYCMD% echo [..] A .venv mappa mar nem hasznalhato ^(lecserelt Python?^), ujraepitem.
+echo [..] Virtualis kornyezet letrehozasa a .venv mappaban ^(egyszeri^)...
+%PYLAUNCH% -m venv --clear "%VENVDIR%"
+%PYCMD% -c "import pip" >nul 2>&1
+if "%ERRORLEVEL%"=="0" goto :venv_kesz
+echo [FIGYELEM] A virtualis kornyezet nem jott letre.
+echo            A rendszer-Pythont hasznalom, --user telepitessel.
+set PYCMD=%PYLAUNCH%
+set "PIPOPT=--user"
+goto :fuggosegek
 
+:venv_kesz
+echo [OK] Virtualis kornyezet keszen all.
+
+:fuggosegek
 rem --- 4. Fuggosegek ------------------------------------------------
 rem  Csak a httpx kell. A tkinter a Python resze (Windowson alapbol
 rem  telepitve), a HTML-elemzest a szabvanykonyvtar vegzi.
@@ -119,7 +125,7 @@ for /f "tokens=3" %%a in ('reg query "HKLM\SYSTEM\CurrentControlSet\Control\File
 if not "%LP%"=="0x1" (
     echo [INFO] A hosszu utvonalak tamogatasa nincs bekapcsolva a rendszeren.
     echo        A program ezert 240 karakter ala rovidit minden utvonalat.
-    echo        Ha teljes fanevekre van szukseged, rendszergazdakent:
+    echo        Ha a teljes fajlnevekre szukseged van, rendszergazdakent:
     echo        reg add "HKLM\SYSTEM\CurrentControlSet\Control\FileSystem" /v LongPathsEnabled /t REG_DWORD /d 1 /f
 )
 

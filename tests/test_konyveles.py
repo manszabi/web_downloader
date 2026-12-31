@@ -208,7 +208,7 @@ p = OUT / "proba.bin"
 check("hianyzo fajlra None", disk_size(p) is None)
 p.write_bytes(b"12345")
 check("meglevo fajlra a meret", disk_size(p) == 5, str(disk_size(p)))
-check("konyvtarra sem hibazik el", disk_size(OUT) is not None)
+check("a konyvtar nem fajl: arra is None", disk_size(OUT) is None, str(disk_size(OUT)))
 
 mgr = DownloadManager(fresh("k7"), 2, client=client)
 mkdirek = []
@@ -318,15 +318,20 @@ class Lap:
     def __init__(self, url, html):
         self.status_code = 200
         self.headers = {"content-type": "text/html"}
+        self.charset_encoding = None
         self.url = url
-        self._html = html
+        self._torzs = html.encode()
         self.num_bytes_downloaded = 0
 
-    def iter_text(self, size=8192):
-        for i in range(0, len(self._html), size):
-            darab = self._html[i:i + size]
-            self.num_bytes_downloaded += len(darab.encode())
+    def iter_bytes(self, size=8192):            # a lapok torzse
+        for i in range(0, len(self._torzs), size):
+            darab = self._torzs[i:i + size]
+            self.num_bytes_downloaded += len(darab)
             yield darab
+
+    def iter_text(self, size=8192):             # a robots.txt torzse
+        for darab in self.iter_bytes(size):
+            yield darab.decode()
 
     def __enter__(self):
         return self

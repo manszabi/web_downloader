@@ -15,7 +15,8 @@ a Python szabványkönyvtára végzi.
 ### Windows
 
 Töltsd le a repót, majd kattints duplán az `inditas.bat` fájlra. Az első indításkor létrehoz
-egy `.venv` mappát, telepíti a `httpx`-et, és elindítja a programot.
+egy `.venv` mappát, telepíti a `httpx`-et, és elindítja a programot. Ha a `.venv` később
+használhatatlanná válik (például lecserélted a Pythont), az indító magától újraépíti.
 
 ### Más rendszeren
 
@@ -49,7 +50,10 @@ pip install -e ".[fejlesztes]"
 **Folytatás.** A részletek `.part` fájlba készülnek, a haladást a célkönyvtárban lévő
 `_letoltes_allapot.json` őrzi. A folytatás HTTP `Range` kéréssel történik, `If-Range`
 validátorral: ha a fájl közben megváltozott a szerveren, a letöltés tisztán újraindul
-ahelyett, hogy két verzió darabjai állnának össze. Áramszünet vagy programösszeomlás után
+ahelyett, hogy két verzió darabjai állnának össze. Ha a kiszolgáló nem ad használható
+azonosítót, a méret és a módosítás dátuma dönt. Megszakadó kapcsolatnál a program addig
+próbálkozik, amíg minden kísérlet előrébb jut; egy helyben toporogva négy kísérlet után adja
+fel. Áramszünet vagy programösszeomlás után
 legfeljebb néhány másodpercnyi letöltés vész el, és a program indításkor magától felkínálja
 a folytatást. A részfájl ötmásodpercenként `fsync`-cel a lemezre is kikerül, nem csak az
 operációs rendszer gyorsítótárába – így nem csak a program összeomlását, hanem az áramszünetet
@@ -86,6 +90,11 @@ letöltött fájlokhoz és a félkész `.part` darabokhoz egyik sem nyúl. Mindk
 Ha egy ép fájlt kézzel mégis kipipálsz, az Indításnál rákérdez: **Igen / Nem / Összes /
 Egyik sem** (az utolsó kettő a többi ilyen fájlra is érvényes).
 
+A táblázat a *méret-ellenőrzés* beállításra igaz, ez az alapértelmezés. A **Meglévő fájl**
+mező (parancssorban `--meglevo`) másik két értéke: *kihagyás* – minden meglévő fájl jó úgy,
+ahogy van, a program a méretét sem kérdezi meg; *újratöltés* – a meglévőket is letölti újra,
+kérdés nélkül.
+
 **Menet közben állítható szálszám.** A léptető átállítása azonnal hat. Csökkentéskor a fölös
 szálak befejezik a folyamatban lévő fájlt, és csak utána lépnek ki — így letöltött bájt nem
 vész kárba.
@@ -99,8 +108,10 @@ python letolto.py --no-gui -o ./letoltesek      # csak a félbemaradtak folytat�
 
 Kapcsolók: `--html`, `--any-host`, `--ignore-robots`, `--robots-5xx-stop`,
 `--meglevo {kihagyás,méret-ellenőrzés,újratöltés}`, `-t/--threads` (1–32), `-d/--depth` (0–8).
-Kilépési kód: 0 = rendben, 1 = volt hibás fájl, 2 = hibás kapcsoló, 130 = Ctrl+C-vel
-megszakítva (a félkész állapot ilyenkor is mentődik).
+Kilépési kód: 0 = rendben, 1 = volt hibás fájl, vagy a megadott oldalt nem sikerült beolvasni,
+2 = hibás kapcsoló, 130 = Ctrl+C-vel megszakítva (a félkész állapot ilyenkor is mentődik).
+A haladássor csak terminálon jelenik meg, fájlba irányítva csak a naplósorok kerülnek a
+kimenetbe.
 
 ---
 
@@ -142,16 +153,18 @@ python tests/test_gui_szinkron.py  python tests/test_robots.py
 python tests/test_naplo.py         python tests/test_gui_robots.py
 python tests/test_hatekonysag.py   python tests/test_gui_todo.py
 python tests/test_konyveles.py     python tests/test_javitasok.py
-python tests/test_gui_javitasok.py
+python tests/test_gui_javitasok.py python tests/test_megbizhatosag.py
+python tests/test_gui_megbizhatosag.py
 ```
 
 Minden feltöltésnél GitHub Actions is lefuttatja őket, **Linuxon és Windowson**, Python 3.11
 és 3.14 alatt, a `ruff` és a szigorú `mypy` mellé (`.github/workflows/ellenorzes.yml`).
 
-Jelenlegi állás: **563 ellenőrzés 19 szkriptben, mind sikeres** Linuxon; a Windows-ágat a CI
+Jelenlegi állás: **665 ellenőrzés 21 szkriptben, mind sikeres** Linuxon; a Windows-ágat a CI
 futtatja (az első Windows-futások három valódi, Linuxot feltételező tesztbeli hibát hoztak
 felszínre, lásd a jegyzőkönyv 10. pontját). A 2.1-es javítások regressziós tesztjei a
-`tests/test_javitasok.py`-ban és a `tests/test_gui_javitasok.py`-ban vannak. A GUI-tesztek
+`tests/test_javitasok.py`-ban és a `tests/test_gui_javitasok.py`-ban vannak, a 2.2-eseké a
+`tests/test_megbizhatosag.py`-ban és a `tests/test_gui_megbizhatosag.py`-ban. A GUI-tesztek
 valódi ablakot nyitnak.
 A `tests/TESZTJEGYZOKONYV.md` tartalmazza a mérési eredményeket és az ismert korlátokat.
 

@@ -5,6 +5,7 @@
 Tedd az `inditas.bat`, a `letolto.py`, a `letolto_gui.py` és a `requirements.txt` fájlt egy
 mappába (vagy töltsd le az egész repót), és kattints duplán a `.bat`-ra.
 Az első indításkor létrehoz egy `.venv` mappát, és telepíti az egyetlen függőséget (`httpx`).
+Ha a `.venv` később használhatatlanná válik (például lecserélted a Pythont), magától újraépíti.
 Python 3.11 vagy újabb szükséges.
 
 Más rendszeren: `pip install httpx`, majd `python letolto.py`.
@@ -33,7 +34,9 @@ Más rendszeren: `pip install httpx`, majd `python letolto.py`.
 
 Ha egy ép fájlt kézzel mégis kipipálsz, az Indításnál rákérdez: **Igen / Nem / Összes /
 Egyik sem**. Az „Összes" a többi ilyen fájlra is igent, az „Egyik sem" nemet mond, és egyik
-sem kérdez újra.
+sem kérdez újra. Amit ugyanebben a munkamenetben töltött le, arra nem kérdez rá.
+
+Ha a megadott oldalt nem sikerül beolvasni, a korábbi lista és a kiterjesztés-panel megmarad.
 
 ### Kiterjesztések mező és HTML
 
@@ -66,7 +69,12 @@ Ebben a fájlban őrződik az URL, a célkönyvtár, a kiterjesztés-szűrő, a 
   az átirányítás célját is sajátnak tekinti.
 * **Szálak** – letöltés közben is állítható, azonnal hat. Csökkentéskor a futó fájlok
   befejeződnek, csak utána lép ki a fölös szál.
-* **Meglévő fájl** – *kihagyás* / *méret-ellenőrzés* (alapértelmezett) / *újratöltés*.
+* **Meglévő fájl** – mi legyen azzal, ami már megvan a célkönyvtárban:
+  * *kihagyás*: jó úgy, ahogy van, a szervert meg sem kérdezi;
+  * *méret-ellenőrzés* (alapértelmezett): a szerver szerinti mérettel veti össze, és csak a
+    sérültet vagy csonkát tölti le újra;
+  * *újratöltés*: mindet letölti újra, kérdés nélkül. A régi fájl addig a helyén marad, amíg az
+    új el nem készül.
 * **robots.txt betartása** – ajánlott bekapcsolva hagyni. A szabályokat az RFC 9309
   szerint értelmezi: a `*` és a záró `$` joker is érvényes, ütközéskor a leghosszabb minta
   dönt, azonos hossznál pedig az `Allow` – így az `Allow` felül tudja írni a tágabb
@@ -101,7 +109,9 @@ is. A pontos helyét a *Beállítások mappája* gomb írja ki.
 A *Szünet* és a *Leállítás* is folytatható állapotot hagy maga után; a részfájlok `.part`
 kiterjesztéssel készülnek, a haladást a célkönyvtárban lévő `_letoltes_allapot.json` őrzi.
 Áramszünet vagy programösszeomlás után legfeljebb néhány másodpercnyi letöltés vész el,
-a folytatás onnan indul.
+a folytatás onnan indul. Megszakadó kapcsolatnál magától folytatja, amíg minden kísérlet
+előrébb jut; ha négyszer egymás után egy bájt sem érkezik, a fájl *hiba* állapotba kerül, és
+az *Indítás* újra megpróbálja.
 
 ## Parancssori mód
 
@@ -112,6 +122,8 @@ python letolto.py --no-gui -o C:\letoltesek          # csak a félbemaradtak fol
 
 Kapcsolók: `--html`, `--any-host`, `--ignore-robots`, `--robots-5xx-stop`,
 `--meglevo {kihagyás,méret-ellenőrzés,újratöltés}`, `-t/--threads`, `-d/--depth`.
+Az `-e` a `*.pdf;*.zip` alakot is érti. Kilépési kód: 0 = rendben, 1 = volt hibás fájl, vagy a
+megadott oldalt nem sikerült beolvasni, 2 = hibás kapcsoló, 130 = megszakítva.
 
 ## Fájlok
 
@@ -134,7 +146,8 @@ python tests/test_gui_szinkron.py   python tests/test_robots.py
 python tests/test_naplo.py          python tests/test_gui_robots.py
 python tests/test_hatekonysag.py    python tests/test_gui_todo.py
 python tests/test_konyveles.py      python tests/test_javitasok.py
-python tests/test_gui_javitasok.py
+python tests/test_gui_javitasok.py  python tests/test_megbizhatosag.py
+python tests/test_gui_megbizhatosag.py
 ```
 
 A GUI-tesztek valódi ablakot nyitnak. A `testsrv.py` a tesztekhez tartozó helyi

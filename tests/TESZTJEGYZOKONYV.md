@@ -239,6 +239,9 @@ eredeti szabálya szerint „minden kiterjesztést" jelent - enélkül az „Egy
 ## 8. Ismert korlátok
 
 * A `Content-Disposition` fejlécben megadott fájlnevet nem használja (az URL-ből képzi a nevet).
+* A `srcset` attribútumban és a CSS-ben hivatkozott képeket nem gyűjti be.
+* Egy célkönyvtárral egyszerre csak egy példány dolgozhat: kettő egymás állapotfájlját és
+  `.part` darabjait írná felül.
 * A meglévő fájlok ellenőrzése **méret alapján** történik, nem tartalom (ellenőrzőösszeg) alapján:
   az azonos méretű, de eltérő tartalmú fájlt elfogadja. Tartalomellenőrzéshez a szervernek
   ellenőrzőösszeget kellene közölnie, amit a legtöbb nem tesz meg.
@@ -427,3 +430,71 @@ Python-verziója 3.14 (classifier is); a ruff az importsorrendet is ellenőrzi (
 
 A csomag mostantól **563 ellenőrzés** (az 510 mellé a két új szkript 34 + 19 pontja), mind
 sikeres Linuxon (Python 3.12, Xvfb); `ruff` és szigorú `mypy` tiszta.
+
+---
+
+## 14. Megbízhatóság rossz körülmények között (2.2, 2026-12)
+
+Újabb teljes átnézés, ezúttal azzal a kérdéssel, mit csinál a program, ha a kiszolgáló, a
+hálózat vagy a lemez nem úgy viselkedik, ahogy kellene. A regressziós tesztek:
+`tests/test_megbizhatosag.py` (ablak nélkül, 76 pont) és `tests/test_gui_megbizhatosag.py`
+(valódi ablakkal, 26 pont). A 2.1-es kódon is lefuttattuk őket: a mag 64 ponton, a felület 13
+ponton hibázott, utána az ablakos szkript kivétellel meg is állt.
+
+**Rossz tartalmú fájl keletkezett**
+
+| # | Hiba | Következmény | Javítás |
+|---|---|---|---|
+| 1 | A `.tar.gz` mellé küldött `Content-Encoding: gzip` | a fájl kicsomagolva került a lemezre, `.tar.gz` néven egy sima tar | az eleve gzip-tömörített fájl bájtjai érintetlenek (`stored_compressed`) |
+| 2 | Közben kicserélt fájl folytatása, ha nincs erős ETag, vagy a kiszolgáló nem figyel az `If-Range`-re | két változat darabjai egy fájlban, „kész" állapottal | a méretet, az azonosítót és a dátumot a válaszból is ellenőrizzük (`_part_outdated`) |
+| 3 | 202, 204 vagy cím nélküli 3xx válasz | a „később" üzenet vagy egy üres fájl lett a letöltés eredménye | csak a 200, 203 és 206 hordoz fájlt (`HTTP_CONTENT`) |
+| 4 | `Content-Range` nélküli 206 | a darab rossz helyre íródhatott | elölről kezdi |
+| 5 | Ismert méret, csonka fájl, HEAD-et nem engedő kiszolgáló | a csonka fájl „kész" lett, és a jó méretet is elfelejtette | a korábban igazolt méret dönt (`_trust_unverified`) |
+
+**A letöltés feleslegesen elbukott, vagy elölről kezdődött**
+
+| # | Hiba | Következmény | Javítás |
+|---|---|---|---|
+| 6 | A kapcsolódás hibája nem számított újrapróbálhatónak | egy rövid hálózatkimaradás alatt az összes sorra kerülő fájl azonnal hibás lett | újrapróbálkozás; a tanúsítvány- és címhiba továbbra is azonnali |
+| 7 | A négy kísérlet a teljes fájlra szólt | nagy fájl rossz vonalon sosem készült el, pedig minden kísérlet előrébb jutott | haladásnál a számláló újraindul |
+| 8 | Gyenge ETag az `If-Range`-ben | a szabványos kiszolgáló mindig a teljes fájlt küldte, nem volt folytatás | `Last-Modified`, vagy `If-Range` nélküli folytatás ellenőrzéssel |
+| 9 | Megszakított felülírás | a `.part` minden indításkor törlődött | megmarad, és folytatódik |
+| 10 | `/docs` és `/docs/a.pdf` ugyanazon az oldalon (ugyanígy `x` és `x.part`) | `IsADirectoryError` vagy `FileExistsError` | a mappa megkülönböztető jelet kap |
+| 11 | A letöltött fájlt vagy mappát közben törölték | „kész" maradt; újratöltéskor `FileNotFoundError` | `reset_missing`, a mappák ellenőrzése indításonként |
+| 12 | Hosszú, nem latin betűs név Linuxon (pl. 95 kínai jel) | `File name too long` | bájtban is korlátozunk |
+| 13 | Az első kérések versenye | szálanként külön HTTP-kliens, és csak az utolsó záródott le | egy kliens, zárral |
+
+**Átvizsgálás**
+
+| # | Hiba | Következmény | Javítás |
+|---|---|---|---|
+| 14 | Egyetlen hibás cím (`http://pelda.hu:port/`) | `InvalidURL`, az egész átvizsgálás eredménye elveszett | kihagyjuk, összesítve naplózzuk |
+| 15 | Hibás `<![…` jelölés a 2025 közepe előtti Python-kiadásokon | `AssertionError`, ugyanaz a következmény | a böngészőkhöz hasonlóan továbblép |
+| 16 | A csak `<meta>`-ban jelölt iso-8859-2 vagy windows-1250 kódolás | az ékezetes fájlnevek letöltése 404 | a HTML szabvány sorrendje: BOM, fejléc, `<meta>` |
+| 17 | BOM a `robots.txt` elején | az első csoport tiltásai elvesztek | a BOM-ot levágjuk |
+| 18 | Átmeneti hiba (503, bontott kapcsolat) egy lapon | a lap minden hivatkozása hiányzott a listából | három kísérlet |
+| 19 | Bejárt lap a fájlok között is; `http://gep` és `http://gep/` külön; `:80` „másik oldal" | ismétlődő vagy hiányzó sorok | egységes címkezelés (`host_key`) |
+| 20 | `mappa\fajl.pdf`, `<frame>`, `<object>`, `<track>` | hiányzó találatok | ezeket is felismerjük |
+
+**Felület, parancssor, indító**
+
+| # | Hiba | Következmény | Javítás |
+|---|---|---|---|
+| 21 | A megjegyzett „Meglévő fájl" beállítás csak átállítás után hatott | a mező mást mutatott, mint amit a program csinált | a kezelő létrehozásakor is átadjuk; az ellenőrzés is követi |
+| 22 | Megszakított ellenőrzés | a meg sem nézett fájlok sérültnek számítottak, és újratöltődtek volna | nincs vizsgálat, nincs ítélet |
+| 23 | Újabb *Indítás* letöltés után | minden frissen letöltött fájlra rákérdezett | a munkamenetben letöltöttekre nem kérdez |
+| 24 | Elérhetetlen oldal átvizsgálása | kiürült a lista és a kiterjesztés-panel | megmarad, az állapotsor szól |
+| 25 | *Korábbi állapot* futó letöltés közben | a lista kicserélődött a szálak alól, hibás összesítő | üzenet, a lista marad |
+| 26 | Várakozó fájl pipájának levétele futás közben | mégis letöltődött | a sor következő eleménél ellenőrizzük |
+| 27 | Kivétel egy eseménykezelőben | konzol nélkül nyomtalanul eltűnt | a naplóba kerül |
+| 28 | CLI: elérhetetlen kezdőlap | 0-s kilépési kód, az ütemezett futtatás „sikeres" | 1-es kód |
+| 29 | CLI: `--meglevo újratöltés`; a felületen kivett pipa; `-e "*.pdf"` | nem töltött újra; csendben kihagyta; nem talált semmit | mindhárom azt teszi, amit kértek |
+| 30 | `inditas.bat`: a `.venv` alap-Pythonját lecserélték | „nincs internetkapcsolat" hibaüzenet, kiút nélkül | felismeri és újraépíti (Windowson valódi futtatással tesztelve) |
+| 31 | Sérült állapotfájl (`Infinity`, nulla jel, 200 000 mély JSON) | a betöltés kivétellel elszállt, a többi bejegyzés is elveszett | csak a hibás bejegyzés marad ki |
+| 32 | Jelszó a címben (`http://nev:jelszo@gep/`) | a mappanévbe és a naplófájlba is bekerült | egyikbe sem kerül |
+
+**Korszerűsítés:** `actions/checkout@v7`, `actions/setup-python@v7`. A verzió 2.2.
+
+A csomag mostantól **665 ellenőrzés** 21 szkriptben (az 563 mellé a két új szkript 76 + 26
+pontja), mind sikeres Linuxon (Python 3.12, httpx 0.29.0, Xvfb); `ruff` és szigorú `mypy`
+tiszta. Windowson eggyel több: ott az `inditas.bat` is lefut egy elrontott `.venv` mellett.
