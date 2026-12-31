@@ -20,6 +20,7 @@ from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
+from types import TracebackType
 
 import letolto as core
 
@@ -141,6 +142,17 @@ class App(tk.Tk):
         self._autoload_job = self.after(200, self._autoload_state)
         self.protocol("WM_DELETE_WINDOW", self._on_close)
 
+    def report_callback_exception(self, exc: type[BaseException], val: BaseException,
+                                  tb: TracebackType | None) -> None:
+        """Egy eseménykezelő váratlan hibája a naplóba is kerüljön.
+
+        A tkinter csak a konzolra írná, ami a ``letolto-gui`` paranccsal vagy a
+        ``pythonw``-vel indítva nincs is: a gomb látszólag nem csinálna semmit.
+        """
+        core.log.error("Váratlan hiba a felületen", exc_info=(exc, val, tb))
+        if not self._closing:
+            self._write_log(f"Váratlan hiba: {exc.__name__}: {core.brief(val)}")
+
     # -- a letöltéskezelő ------------------------------------------------
     @property
     def manager(self) -> core.DownloadManager | None:
@@ -161,7 +173,7 @@ class App(tk.Tk):
         self._pending_rows.clear()
 
     def _new_manager(self, outdir: Path, threads: int) -> core.DownloadManager:
-        manager = core.DownloadManager(outdir, threads)
+        manager = core.DownloadManager(outdir, threads, existing=self.v_existing.get())
         manager.on_event = partial(self._on_manager_event, manager)
         self.manager = manager
         return manager
@@ -492,7 +504,7 @@ class App(tk.Tk):
         core.note(message)                    # ugyanez a sor a naplófájlba is
         self.log.configure(state="normal")
         self.log.insert("end", message + "\n")
-        self._log_lines += 1
+        self._log_lines += message.count("\n") + 1     # az üzenet többsoros is lehet
         if self._log_lines > core.LOG_MAX_LINES:      # a napló nem nőhet korlátlanul
             self.log.delete("1.0", f"{self._log_lines - core.LOG_MAX_LINES + 1}.0")
             self._log_lines = core.LOG_MAX_LINES
@@ -624,8 +636,9 @@ class App(tk.Tk):
         if self.scanning:
             return
         url = self.v_url.get().strip()
-        if not url.startswith(("http://", "https://")):
-            messagebox.showerror("Hiba", "Érvényes http(s) URL szükséges.")
+        if not core.is_valid_url(url):
+            messagebox.showerror("Hiba", "Érvényes http(s) URL szükséges, például: "
+                                         "https://pelda.hu/letoltesek/", parent=self)
             return
         depth = self._int_setting(self.v_depth, "Mélység", 0, core.MAX_DEPTH)
         if depth is None:
@@ -672,6 +685,12 @@ class App(tk.Tk):
         manager = self._ensure_manager()
         if manager is None:
             return
+        if manager.running or self.scanning:
+            # A lista a munkásszálak (vagy az ellenőrzés) alól cserélődne ki.
+            messagebox.showinfo("Korábbi állapot", "Előbb várd meg vagy állítsd le a futó "
+                                                   "letöltést, illetve átvizsgálást.",
+                                parent=self)
+            return
         manager.load_state()
         self._write_log(f"{len(manager.items)} bejegyzés betöltve az állapotfájlból.")
 
@@ -681,9 +700,21 @@ class App(tk.Tk):
         Az ablaknak nincs "mégsem" válasza: a "nem" a meglévő fájlt tartja meg, a
         pipát leveszi, és a letöltés a többivel elindul. Korábban ez bool-t adott
         vissza, amit a hívó ellenőrzött is - csak épp mindig igaz volt.
+
+        Amit ebben a munkamenetben töltöttünk le, arra nem kérdezünk rá: a pipája
+        csak azért van még fenn, mert az összesítőben a kész fájlok is látszanak. Ha
+        a felhasználó maga pipálja ki újra, az már kérés, arra jön a kérdés.
         """
-        candidates = [i for i in manager.snapshot()
-                      if i.selected and i.status == core.Status.DONE and not i.force]
+        done = [i for i in manager.snapshot()
+                if i.selected and i.status == core.Status.DONE and not i.force
+                and not manager.reset_missing(i)]
+        fresh = [i for i in done if i.fresh]
+        if fresh:
+            manager.set_selected([i.url for i in fresh], False)
+            for item in fresh:
+                self._queue_row(item)
+            self._flush_rows()
+        candidates = [i for i in done if not i.fresh]
         if not candidates:
             return
         answer = ""
@@ -1018,6 +1049,13 @@ class App(tk.Tk):
         if self.manager is None:
             self._scan_finished()
             return
+        if result.failed and not self.scan_stop.is_set():
+            # A lista és a kiterjesztés-panel maradjon, ahogy volt: egy elgépelt cím
+            # vagy egy átmeneti hiba ne üresítse ki az előző átvizsgálást.
+            self._write_log("Az átvizsgálás nem járt eredménnyel.")
+            self.v_status.set("A megadott oldal nem olvasható be - az okát a napló mutatja.")
+            self._scan_finished()
+            return
         wanted = core.parse_ext_filter(self.v_ext.get())
         # A csoportosítás minden találatot végigjár; a matching_extensions() még
         # egyszer megcsinálta ugyanezt. A kész csoportokból ugyanaz jön ki.
@@ -1124,7 +1162,10 @@ class App(tk.Tk):
                 self._queue_row(item)
         self._flush_rows()
         waiting = len(manager.pending())
-        if intact or broken:
+        if broken and manager.existing == core.Existing.REDOWNLOAD:
+            self._write_log(f"{len(broken)} meglévő fájl is újratöltődik (a \"Meglévő fájl\" "
+                            "beállítás szerint).")
+        elif intact or broken:
             self._write_log(f"Ellenőrzés kész: {len(intact)} fájl már megvan épen "
                             f"(pipa levéve), {len(broken)} sérült vagy hiányos.")
         self.v_status.set(f"{waiting} fájl letöltésre kijelölve.")
@@ -1150,7 +1191,20 @@ class App(tk.Tk):
         self.b_start.configure(state="normal")
         self.b_pause.configure(state="disabled", text="Szünet")
         self.b_stop.configure(state="disabled")
-        self.v_status.set("Befejezve vagy leállítva - a félkész fájlok folytathatók.")
+        manager = self.manager
+        if manager is None:
+            return
+        waiting = manager.pending()
+        errors = sum(item.status == core.Status.ERROR for item in waiting)
+        if not waiting:
+            message = f"Kész: mind a {manager.totals.done_files} kijelölt fájl megvan."
+        elif errors == len(waiting):
+            message = (f"Befejezve, {errors} fájl hibás (lásd az Állapot oszlopot) - az "
+                       "Indítás újra megpróbálja.")
+        else:
+            message = (f"Leállítva: {len(waiting)} fájl van hátra"
+                       f"{f', ebből {errors} hibás' if errors else ''} - az Indítás folytatja.")
+        self.v_status.set(message)
 
     def _refresh_status(self) -> None:
         manager = self.manager
@@ -1186,3 +1240,7 @@ def run_gui() -> int:                                   # pragma: no cover (GUI)
     core.enable_dpi_awareness()
     App().mainloop()
     return 0
+
+
+if __name__ == "__main__":              # közvetlenül indítva is a szokott úton nyíljon meg
+    raise SystemExit(core.main([]))

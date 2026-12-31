@@ -18,10 +18,12 @@ Követelmény: Python 3.11+, httpx.
 from __future__ import annotations
 
 import argparse
+import codecs
 import json
 import logging
 import os
 import re
+import stat
 import subprocess
 import sys
 import threading
@@ -32,6 +34,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 from dataclasses import dataclass
 from dataclasses import field as dataclass_field
+from email.utils import parsedate_to_datetime
 from enum import StrEnum
 from hashlib import blake2b
 from html.parser import HTMLParser
@@ -49,7 +52,7 @@ try:
 except ModuleNotFoundError as exc:  # pragma: no cover
     raise SystemExit("Hiányzó függőség. Telepítés:\n\n    pip install httpx\n") from exc
 
-__version__ = "2.1"
+__version__ = "2.2"
 
 log = logging.getLogger("letolto")
 
@@ -95,12 +98,17 @@ MAX_RETRY_AFTER: Final = 30            # a Retry-After fejlécet ennyi másodper
 MAX_EXT_LEN: Final = 10                # ennél hosszabb utótagot nem tekintünk kiterjesztésnek
 HTTP_OK: Final = 200
 HTTP_PARTIAL: Final = 206
-HTTP_BAD_REQUEST: Final = 400
+# Csak ezekben a válaszokban van fájltartalom. A 202 ("még készül"), a 204 (üres)
+# vagy egy cím nélküli 3xx törzsét fájlként elmenteni néma hiba lenne.
+HTTP_CONTENT: Final = frozenset({200, 203, 206})
 HTTP_RANGE_NOT_SATISFIABLE: Final = 416
 HTTP_SERVER_ERROR: Final = 500          # ettől fölfelé a kiszolgáló hibája
 ROBOTS_TRIES: Final = 3                # a robots.txt lekérésének próbálkozásai
 ROBOTS_RETRY_WAIT: Final = 1.0         # az újrapróbálkozások közti alapszünet (mp)
 ROBOTS_MAX_TEXT: Final = 512 * 1024    # ennyi karakternél hosszabb robots.txt-t nem olvasunk
+PAGE_TRIES: Final = 3                  # egy lap beolvasásának próbálkozásai
+PAGE_RETRY_WAIT: Final = 1.0           # az újrapróbálkozások közti alapszünet (mp)
+META_BYTES: Final = 4096               # a lap elején eddig keressük a <meta charset>-et
 RETRY_STATUS: Final = frozenset({408, 425, 429, 500, 502, 503, 504})
 HTML_EXTS: Final = frozenset({"", ".html", ".htm", ".xhtml", ".php", ".asp",
                               ".aspx", ".jsp", ".cgi", ".shtml"})
@@ -127,6 +135,9 @@ _WIN_RESERVED: Final = frozenset(
 )
 _ILLEGAL_CHARS: Final = re.compile(r'[<>:"|?*\\/\x00-\x1f]')
 _MAX_COMPONENT: Final = 100            # egy útvonalelem max hossza
+_MAX_COMPONENT_BYTES: Final = 230      # és bájtban: Linuxon 255 fér el, a .part-tal együtt
+# Ezek a fájlok maguk is gzip-tömörítettek (lásd stored_compressed).
+GZIP_EXTS: Final = frozenset({".gz", ".tgz", ".svgz"})
 MAX_ABS_PATH: Final = 240              # a teljes út korlátja: a Windows MAX_PATH (260) alatt
 MAX_REL_PATH: Final = 240              # a célkönyvtáron belüli út ennél hosszabban lapul
 
@@ -278,9 +289,15 @@ def close_file_log() -> None:
         handler.close()
 
 
+_URL_PASSWORD: Final = re.compile(r"(://[^/\s:@]*):[^/\s@]+@")
+
+
 def note(message: str) -> None:
-    """Egy sor a naplófájlba. Naplózás nélkül (tesztek) csendben elszáll."""
-    file_log.info("%s", message)
+    """Egy sor a naplófájlba. Naplózás nélkül (tesztek) csendben elszáll.
+
+    A címbe írt jelszó (``http://nev:jelszo@gep/``) nem kerül a naplóba.
+    """
+    file_log.info("%s", _URL_PASSWORD.sub(r"\1:***@", message))
 
 
 # --------------------------------------------------------------------------- #
@@ -322,12 +339,19 @@ def safe_component(raw: str) -> str:
         return "_"
     if _stem(name) in _WIN_RESERVED:              # CON.txt is foglalt!
         name = "_" + name
-    if len(name) > _MAX_COMPONENT:                # hosszú név rövidítése, kiterjesztés megtartva
-        root, dot, ext = name.rpartition(".")
+    if len(name) > _MAX_COMPONENT or _byte_len(name) > _MAX_COMPONENT_BYTES:
+        root, dot, ext = name.rpartition(".")     # rövidítés, a kiterjesztés megtartva
         ext = f".{ext}" if dot and len(ext) <= MAX_EXT_LEN else ""
-        keep = _MAX_COMPONENT - len(ext) - 9
-        name = f"{(root or name)[:keep]}_{_short_hash(name)}{ext}"
+        keep = (root or name)[:_MAX_COMPONENT - len(ext) - 9]
+        # A Linux bájtban korlátoz: száz ékezetes betű még elfér, száz kínai nem.
+        room = _MAX_COMPONENT_BYTES - _byte_len(ext) - 9
+        keep = keep.encode("utf-8", "replace")[:room].decode("utf-8", "ignore")
+        name = f"{keep}_{_short_hash(name)}{ext}"
     return name
+
+
+def _byte_len(text: str) -> int:
+    return len(text.encode("utf-8", "replace"))
 
 
 def _short_hash(text: str) -> str:
@@ -339,6 +363,7 @@ def url_to_relpath(url: str) -> Path:
     """URL -> a célkönyvtáron belüli relatív útvonal, a szerver szerkezetét tükrözve."""
     parts = urlparse(url)
     segments = [safe_component(s) for s in PurePosixPath(parts.path).parts if s != "/"]
+    host = safe_component(parts.netloc.rpartition("@")[2])   # név és jelszó nélkül
     # A perjelre végződő cím egy könyvtár "főoldala" (mint a wgetnél): ha
     # magát a könyvtárnevet kapná fájlnévnek, a benne lévő fájlok
     # ("/docs/" mellett "/docs/a.pdf") nem férnének el, mert ugyanazon a néven
@@ -349,15 +374,28 @@ def url_to_relpath(url: str) -> Path:
         root, dot, ext = segments[-1].rpartition(".")
         tag = _short_hash(parts.query)
         segments[-1] = f"{root}_{tag}.{ext}" if dot else f"{segments[-1]}_{tag}"
-    rel = Path(safe_component(parts.netloc), *segments)
+    rel = Path(host, *segments)
     if len(str(rel)) > MAX_REL_PATH:              # túl hosszú út lapítása
-        rel = Path(safe_component(parts.netloc),
-                   f"{_short_hash(url)}_{segments[-1][-60:]}")
+        rel = Path(host, f"{_short_hash(url)}_{segments[-1][-60:]}")
     return rel
 
 
 def url_ext(url: str) -> str:
     return PurePosixPath(urlparse(url).path).suffix.lower()
+
+
+def is_valid_url(url: str) -> bool:
+    """Teljes http(s) cím-e, amit a HTTP-kliens is elfogad.
+
+    Az urllib megengedőbb a httpx-nél: a hibás portú ("http://gep:port/") vagy
+    vezérlőkaraktert tartalmazó címre a kérés ``InvalidURL``-lel szállna el, ami
+    nem ``HTTPError``, tehát az egész átvizsgálást magával vinné.
+    """
+    try:
+        parsed = httpx.URL(url)
+    except (httpx.InvalidURL, ValueError):
+        return False
+    return parsed.scheme in ("http", "https") and bool(parsed.host)
 
 
 def parse_content_range_total(value: str | None) -> int | None:
@@ -391,12 +429,82 @@ class WritePlan:
     restart: bool        # a szerver eldobta a folytatási kérést
 
 
-def plan_write(resp: httpx.Response, done: int) -> WritePlan | None:
+def stored_compressed(url: str, encoding: str) -> bool:
+    """Maga a fájl gzip-tömörített, nem csak az átvitel?
+
+    Sok kiszolgáló a ``.tar.gz`` mellé is odaírja a ``Content-Encoding: gzip``
+    fejlécet. Kicsomagolva egy ``.tar.gz`` nevű, valójában sima tar maradna a
+    lemezen, amit semmi sem nyit meg; a böngészők is érintetlenül mentik.
+    """
+    return encoding.lower() in ("gzip", "x-gzip") and url_ext(url) in GZIP_EXTS
+
+
+def pick_validator(headers: httpx.Headers) -> str | None:
+    """Mihez kössük a folytatást: erős ETag, Last-Modified, végül gyenge ETag.
+
+    A gyenge ETag (``W/"..."``) az If-Range fejlécben nem használható (RFC 9110
+    §13.1.5): a szabványos kiszolgáló erre mindig a teljes fájlt küldi, tehát a
+    letöltés sosem folytatódna.
+    """
+    etag: str = headers.get("etag", "").strip()
+    modified: str = headers.get("last-modified", "").strip()
+    if etag and not etag.startswith("W/"):
+        return etag
+    return modified or etag or None
+
+
+def validator_changed(resp: httpx.Response, validator: str | None) -> bool:
+    """Másik változatból való-e a kapott darab, mint amivel a letöltés indult.
+
+    A szabványos kiszolgáló az ``If-Range`` alapján ezt maga eldönti; a gyenge
+    ETaget viszont nem küldhetjük el neki, és van, amelyik a fejlécet figyelmen
+    kívül hagyja. Ha a válaszban nincs azonosító, nem tudunk ellentmondást mutatni.
+    """
+    if not validator:
+        return False
+    is_date = validator.endswith(" GMT")
+    current = resp.headers.get("last-modified" if is_date else "etag", "").strip()
+    return bool(current) and current.removeprefix("W/") != validator.removeprefix("W/")
+
+
+def newer_on_server(resp: httpx.Response, part: Path) -> bool:
+    """Módosult-e a fájl a kiszolgálón azóta, hogy a ``.part`` utoljára íródott."""
+    try:
+        modified = parsedate_to_datetime(resp.headers.get("last-modified", ""))
+        return modified.timestamp() > part.stat().st_mtime
+    except (OSError, ValueError, OverflowError):    # nincs vagy hibás fejléc
+        return False
+
+
+def retry_after(resp: httpx.Response) -> float | None:
+    """A kiszolgáló kért várakozása másodpercben (``Retry-After``), korlátozva."""
+    wait = resp.headers.get("retry-after", "")
+    return min(int(wait), MAX_RETRY_AFTER) if wait.isdecimal() else None
+
+
+def host_key(url: str) -> str:
+    """Gépnév (és a szokásostól eltérő port) az "azonos domain" összevetéséhez.
+
+    A gépnév kis- és nagybetűre érzéketlen (RFC 3986 §3.2.2); a kiírt alapértelmezett
+    port és a címbe tett felhasználónév pedig nem tesz belőle másik oldalt.
+    """
+    parts = urlparse(url)
+    try:
+        port = parts.port
+    except ValueError:                  # hibás port: a cím úgysem használható
+        port = None
+    host = (parts.hostname or "").removesuffix(".")
+    return host if port in (None, {"http": 80, "https": 443}.get(parts.scheme)) \
+        else f"{host}:{port}"
+
+
+def plan_write(resp: httpx.Response, done: int, raw: bool = False) -> WritePlan | None:
     """A válasz fejlécei alapján eldönti, hogyan folytatódjon az írás.
 
     Ha a szerver tömörítve küld, a Content-Length a tömörített méretre
     vonatkozik, a lemezen levő bájtszám pedig a kicsomagoltra: ilyenkor a
-    bájteltolásos folytatás elvileg sem működhet, ezért letiltjuk.
+    bájteltolásos folytatás elvileg sem működhet, ezért letiltjuk. Kivétel a
+    ``raw``: ilyenkor a tömörített bájtok maguk a fájl (``stored_compressed``).
 
     A 206-os válasznál a ``Content-Range`` kezdetét is összevetjük azzal, amit
     kértünk: egy hibás kiszolgáló vagy gyorsítótár más tartományt is küldhet, és
@@ -405,7 +513,7 @@ def plan_write(resp: httpx.Response, done: int) -> WritePlan | None:
     (``None``), és a hívó a folytatás nélküli újratöltést választja.
     """
     encoding = resp.headers.get("content-encoding", "identity").lower()
-    encoded = encoding not in ("", "identity")
+    encoded = encoding not in ("", "identity") and not raw
     no_ranges = resp.headers.get("accept-ranges", "").lower() == "none"
     length = resp.headers.get("content-length", "")
     declared = int(length) if length.isdigit() else 0
@@ -414,6 +522,8 @@ def plan_write(resp: httpx.Response, done: int) -> WritePlan | None:
         content_range = resp.headers.get("content-range")
         total = parse_content_range_total(content_range)
         start = parse_content_range_start(content_range)
+        if start is None and done:                 # nem tudni, honnan való a darab
+            return None
         if start is not None and start != done:
             if start != 0:
                 return None
@@ -445,7 +555,7 @@ def atomic_replace(src: Path, dst: Path, attempts: int = 5) -> None:
 
 
 def disk_size(path: Path) -> int | None:
-    """A fájl mérete a lemezen, vagy None, ha nincs meg.
+    """A fájl mérete a lemezen, vagy None, ha nincs meg (egy mappa nem fájl).
 
     Az ``exists()`` + ``stat()`` páros kétszer kérdezi meg ugyanazt az
     operációs rendszertől, és a két hívás közt a fájl el is tűnhet (verseny).
@@ -453,9 +563,10 @@ def disk_size(path: Path) -> int | None:
     így negyvenezer helyett húszezer rendszerhívás.
     """
     try:
-        return path.stat().st_size
+        info = path.stat()
     except OSError:                     # nincs meg, vagy nem olvasható a mappa
         return None
+    return info.st_size if stat.S_ISREG(info.st_mode) else None
 
 
 def fit_path(outdir: Path, rel: Path, limit: int = MAX_ABS_PATH) -> Path:
@@ -566,7 +677,8 @@ class LinkExtractor(HTMLParser):
 
     _ATTR_OF: Final = {"a": "href", "area": "href", "link": "href",
                        "img": "src", "source": "src", "video": "src",
-                       "audio": "src", "embed": "src", "iframe": "src"}
+                       "audio": "src", "embed": "src", "iframe": "src",
+                       "frame": "src", "track": "src", "object": "data"}
 
     def __init__(self) -> None:
         super().__init__(convert_charrefs=True)
@@ -590,6 +702,44 @@ class LinkExtractor(HTMLParser):
 
     def handle_data(self, data: str) -> None:      # nem tároljuk a szöveget
         return
+
+    def parse_html_declaration(self, i: int) -> int:
+        """Hibás ``<![...`` jelölésnél is menjen tovább, ahogy a böngészők.
+
+        A 2025 közepe előtti Python-kiadások (a 3.11 és a 3.12 utolsó windowsos
+        telepítője is ilyen) erre ``AssertionError``-t dobnak: egyetlen elrontott
+        lap az egész átvizsgálás eredményét elvinné.
+        """
+        try:
+            return super().parse_html_declaration(i)
+        except AssertionError:
+            return self.parse_bogus_comment(i)
+
+
+_META_CHARSET: Final = re.compile(rb"<meta[^>]*?charset\s*=\s*[\"']?\s*([\w.:-]+)", re.IGNORECASE)
+
+
+def page_encoding(declared: str | None, head: bytes) -> str:
+    """A lap kódolása a HTML szabvány sorrendjében: BOM, HTTP-fejléc, ``<meta>``.
+
+    A régebbi magyar oldalak nagy része iso-8859-2 vagy windows-1250, és ezt csak
+    a lapon belül jelöli. UTF-8-nak olvasva az ékezetes fájlnevek a hivatkozásban
+    helyettesítő jellé válnának, és a letöltésük biztosan 404 lenne.
+    """
+    if head.startswith(codecs.BOM_UTF8):
+        return "utf-8-sig"
+    if head.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
+        return "utf-16"
+    if declared is None:
+        found = _META_CHARSET.search(head[:META_BYTES])
+        declared = found[1].decode("ascii", "ignore") if found else None
+        if declared and declared.lower().startswith(("utf-16", "utf-32")):
+            declared = None            # ha igaz volna, a <meta> sem lenne olvasható
+    try:
+        bytes(4).decode(declared or "utf-8")   # az üres bájtsorra a Python nem ellenőriz
+    except (LookupError, ValueError):          # ismeretlen vagy nem szöveges kódolás
+        return "utf-8"
+    return declared or "utf-8"
 
 
 # --------------------------------------------------------------------------- #
@@ -627,6 +777,11 @@ class ScanResult:
     pages: list[str] = dataclass_field(default_factory=list)   # bejárt HTML oldalak
 
     @property
+    def failed(self) -> bool:
+        """Már a kezdőoldalt sem sikerült beolvasni (különben az itt szerepelne)."""
+        return not self.files and not self.pages
+
+    @property
     def all_urls(self) -> list[str]:
         return [*self.files, *self.pages]
 
@@ -641,8 +796,11 @@ class ScanResult:
 
 
 def parse_ext_filter(text: str) -> set[str]:
-    """A "Kiterjesztések" mező szövegéből a keresett címkék halmaza."""
-    return {e.strip().lstrip(".").lower() for e in text.split(",") if e.strip()}
+    """A "Kiterjesztések" mező szövegéből a keresett címkék halmaza.
+
+    A "*.pdf" és a pontosvesszős felsorolás is érthető, tehát el is fogadjuk.
+    """
+    return {e.strip().lstrip("*.").lower() for e in re.split("[,;]", text) if e.strip()}
 
 
 def choose_labels(labels: Iterable[str], wanted: set[str], want_html: bool) -> set[str]:
@@ -735,7 +893,9 @@ class RobotsRules:
         agents: list[str] = []      # az épp nyitott csoport fejlécei
         in_header = True            # még a csoport fejlécénél tartunk?
 
-        for raw in text.splitlines():
+        # A Jegyzettömb a fájl elejére BOM-ot ír; vele az első User-agent sor
+        # ismeretlen kulcs lenne, és a teljes első csoport tiltásai elvesznének.
+        for raw in text.removeprefix("\ufeff").splitlines():
             line = raw.split("#", 1)[0].strip()
             key, sep, value = line.partition(":")
             if not sep:
@@ -849,7 +1009,7 @@ class Scanner:
                     if resp.status_code < HTTP_SERVER_ERROR:
                         return RobotsRules()   # nincs robots.txt -> nincs tiltás
                     reason = f"HTTP {resp.status_code}"
-            except httpx.HTTPError as exc:
+            except (httpx.HTTPError, httpx.InvalidURL) as exc:
                 reason = type(exc).__name__
             if attempt < ROBOTS_TRIES:
                 self.on_log(f"A robots.txt nem érhető el ({reason}) - {attempt}. kísérlet, "
@@ -905,6 +1065,25 @@ class Scanner:
         """A lap hivatkozásai; ``True``, ha a cím nem HTML (tehát fájl), és
         ``False``, ha nem sikerült elérni.
 
+        Az átmeneti hibát néhányszor újrapróbáljuk, ahogy a robots.txt-nél is: egy
+        kihagyott lappal az összes rajta lévő hivatkozás is kimaradna.
+        """
+        for attempt in range(1, PAGE_TRIES + 1):
+            try:
+                return self._fetch_page(url)
+            except Retryable as exc:
+                if attempt == PAGE_TRIES:
+                    self.on_log(f"{exc}: {url}")
+                    break
+                self.on_log(f"{exc} - {attempt}. kísérlet, újrapróbálom: {url}")
+                wait = PAGE_RETRY_WAIT * attempt if exc.wait is None else exc.wait
+                if self.stop.wait(wait):
+                    raise Cancelled from None
+        return False
+
+    def _fetch_page(self, url: str) -> Page | bool:
+        """Egyetlen kísérlet; az átmeneti hiba ``Retryable`` kivétel.
+
         A hibás (4xx/5xx, hálózati hiba) cím nem fájl: ha annak vennénk, a
         listában egy biztosan elbukó letöltés jelenne meg helyette.
 
@@ -915,28 +1094,38 @@ class Scanner:
         """
         try:
             with self.client.stream("GET", url, timeout=25.0) as resp:
-                if resp.status_code >= HTTP_BAD_REQUEST:
+                if resp.status_code in RETRY_STATUS:
+                    raise Retryable(f"HTTP {resp.status_code}", retry_after(resp))
+                if resp.status_code not in HTTP_CONTENT:
                     self.on_log(f"HTTP {resp.status_code}: {url}")
                     return False
                 ctype = resp.headers.get("content-type", "").split(";")[0].strip().lower()
                 if "html" not in ctype:
                     return True
                 parser = LinkExtractor()
-                for chunk in resp.iter_text(64 * 1024):
+                decoder: codecs.IncrementalDecoder | None = None
+                size = 0
+                for chunk in resp.iter_bytes(64 * 1024):
                     if self.stop.is_set():
                         raise Cancelled
-                    parser.feed(chunk)
-                    # Bájtban mérünk (a konstans is az), nem karakterben.
-                    if resp.num_bytes_downloaded > MAX_HTML_BYTES:
+                    if decoder is None:
+                        name = page_encoding(resp.charset_encoding, chunk)
+                        decoder = codecs.getincrementaldecoder(name)(errors="replace")
+                    parser.feed(decoder.decode(chunk))
+                    # Bájtban mérünk (a konstans is az), és a kicsomagolt méretet:
+                    # egy jól tömöríthető lap a hálózaton jóval kisebbnek látszik.
+                    size += len(chunk)
+                    if size > MAX_HTML_BYTES:
                         self.on_log(f"Túl nagy oldal, félbehagyva: {url}")
                         break
                 parser.close()
                 final = str(resp.url)
                 base = urljoin(final, parser.base) if parser.base else final
                 return Page(final, base, parser.links)
-        except Cancelled:
-            raise
-        except httpx.HTTPError as exc:
+        except (httpx.ReadError, httpx.WriteError, httpx.RemoteProtocolError) as exc:
+            raise Retryable(f"Megszakadt kapcsolat ({brief(exc)})") from exc
+        # Az elérhetetlen gépre és a némán várakoztatóra nem várunk háromszor.
+        except (httpx.HTTPError, httpx.InvalidURL) as exc:
             self.on_log(f"Hiba az oldal olvasásakor ({url}): {brief(exc)}")
             return False
 
@@ -945,23 +1134,25 @@ class Scanner:
                         hosts: set[str]) -> Iterator[str]:
         """A nyers hivatkozásokból abszolút, szűrt http(s) címeket ad vissza.
 
-        A gépnév kis- és nagybetűre érzéketlen (RFC 3986 §3.2.2), ezért a
-        ``hosts`` kisbetűs neveket tartalmaz, és a cím gépnevét is úgy nézzük.
+        A ``hosts`` a ``host_key`` szerinti neveket tartalmazza.
         """
         for raw in links:
             if raw.startswith("#"):          # ugyanaz a lap, nincs mit nézni
                 continue
+            # A "mappa\\fajl.pdf" alakot a böngészők is perjelnek olvassák; a
+            # kérdőjel után viszont a visszaperjel már valódi jel.
+            head, mark, query = raw.partition("?")
             try:
-                full = urldefrag(urljoin(base, raw)).url
+                full = urldefrag(urljoin(base, head.replace("\\", "/") + mark + query)).url
                 parts = urlparse(full)
             except ValueError:               # pl. hibás IPv6-cím: "http://[::1"
                 continue
             # A javascript:, mailto:, data:, tel: és társaik itt esnek ki.
             if parts.scheme not in ("http", "https"):
                 continue
-            if self.cfg.same_host and parts.netloc.lower() not in hosts:
+            if self.cfg.same_host and host_key(full) not in hosts:
                 continue
-            yield full
+            yield full if parts.path else parts._replace(path="/").geturl()
 
     @dataclass(slots=True)
     class _Crawl:
@@ -971,8 +1162,9 @@ class Scanner:
         visited: set[str]           # amit már megnyitottunk
         queued: set[str]            # amit már betettünk a sorba (a duplikátum ellen)
         seen_files: set[str]
+        skipped: dict[str, str]     # kihagyott cím -> miért (robots.txt vagy hibás)
         todo: deque[tuple[str, int]]
-        hosts: set[str]             # a "saját" gépnevek, kisbetűvel
+        hosts: set[str]             # a "saját" gépnevek (lásd host_key)
 
     def run(self) -> ScanResult:
         """A bejárás fő ciklusa: minden megtalált címet visszaad, szűrés nélkül.
@@ -983,10 +1175,11 @@ class Scanner:
         note(f"Átvizsgálás indul: {self.cfg.root} (mélység {self.cfg.depth}, "
              f"{'csak azonos domain' if self.cfg.same_host else 'bármely domain'}, "
              f"robots.txt: {'betartva' if self.cfg.respect_robots else 'figyelmen kívül'})")
-        root = urldefrag(self.cfg.root).url
+        parts = urlparse(urldefrag(self.cfg.root).url)
+        root = parts._replace(path=parts.path or "/").geturl()   # "http://gep" = "http://gep/"
         crawl = self._Crawl(result=ScanResult(), visited=set(), queued={root},
-                            seen_files=set(), todo=deque([(root, 0)]),
-                            hosts={urlparse(root).netloc.lower()})
+                            seen_files=set(), skipped={}, todo=deque([(root, 0)]),
+                            hosts={host_key(root)})
         result, visited, seen_files, todo = (crawl.result, crawl.visited,
                                              crawl.seen_files, crawl.todo)
 
@@ -1016,8 +1209,9 @@ class Scanner:
                     # A kezdőlap átirányíthat másik gépnévre (http://pelda.hu ->
                     # https://www.pelda.hu): enélkül az "azonos domain" szűrő
                     # az oldal összes hivatkozását kidobná.
-                    crawl.hosts.add(urlparse(page.url).netloc.lower())
+                    crawl.hosts.add(host_key(page.url))
                     visited.add(urldefrag(page.url).url)
+                    crawl.queued.add(urldefrag(page.url).url)
                 self.on_log(f"Átvizsgálás (mélység {depth}): {url} - "
                             f"{len(page.links)} hivatkozás")
                 self._sort_links(page.links, page.base, depth, crawl)
@@ -1026,9 +1220,15 @@ class Scanner:
                 break
             except Cancelled:
                 break
+            except Exception as exc:   # egyetlen hibás lap ne vigye el az addigi találatokat
+                self.on_log(f"Váratlan hiba, a lap kimarad ({url}): "
+                            f"{type(exc).__name__}: {brief(exc)}")
 
         if len(visited) >= self.cfg.max_pages:
             self.on_log(f"Elértük az oldalkorlátot ({self.cfg.max_pages}).")
+        for reason in dict.fromkeys(crawl.skipped.values()):
+            urls = [url for url, why in crawl.skipped.items() if why == reason]
+            self.on_log(f"Kimaradt {len(urls)} hivatkozás, mert {reason} (pl. {urls[0]!r}).")
         note(f"Átvizsgálás vége: {len(result.pages)} lap, {len(result.files)} fájl, "
              f"{len(visited)} megnyitott cím")
         return result
@@ -1046,10 +1246,15 @@ class Scanner:
         for full in self._absolute_links(links, base, crawl.hosts):
             # Lapnak látszik és van még mélység -> bejárjuk. A mélységhatáron
             # túl viszont fájlként vesszük fel, hogy ne vesszen el a találat.
+            # Ami már bejárandó (vagy bejárt) lap, az nem kerülhet a fájlok közé is.
             lap = self._looks_like_page(full) and depth < self.cfg.depth
-            if full in (crawl.queued if lap else crawl.seen_files):
+            if full in crawl.queued or full in crawl.seen_files or full in crawl.skipped:
+                continue
+            if not is_valid_url(full):
+                crawl.skipped[full] = "hibás a címük"
                 continue
             if not self._allowed(full):
+                crawl.skipped[full] = "a robots.txt tiltja őket"
                 continue
             if lap:
                 crawl.queued.add(full)
@@ -1078,6 +1283,7 @@ class Item:
     selected: bool = True           # a felületen kipipálva -> letöltendő
     label: str = ""                 # kiterjesztés-címke a szűréshez
     force: bool = False             # a felhasználó kérte a felülírást (nem mentjük el)
+    fresh: bool = False             # ebben a munkamenetben készült el (nem mentjük el)
 
     @property
     def percent(self) -> float:
@@ -1102,6 +1308,7 @@ class Item:
         url = raw["url"]
         if not isinstance(url, str) or not url:
             raise ValueError("érvénytelen cím")
+        url.encode()              # kódolhatatlan jelre ez is ValueError
         validator = raw.get("validator")
         return cls(url=url, path=str(raw["path"]).replace("\\", "/"),
                    total=max(0, int(raw.get("total", 0))),
@@ -1121,10 +1328,16 @@ def is_safe_relpath(path: str) -> bool:
     feltétlenül mi írtuk. Egy abszolút út vagy egy ".." elem a ``outdir / path``
     összefűzésnél a célkönyvtáron *kívülre* mutatna, és a letöltés ott írna
     felül egy fájlt. Windowson a meghajtóbetűs ("C:x") alak is idetartozik.
+    A nulla vagy kódolhatatlan jelet tartalmazó utat a rendszer el sem fogadja.
     """
+    try:
+        path.encode()
+    except UnicodeEncodeError:
+        return False
     posix = PurePosixPath(path)
     return (bool(posix.parts) and not posix.is_absolute()
             and ".." not in posix.parts and not PureWindowsPath(path).drive
+            and "\0" not in path
             and posix.parts != (STATE_FILE,))
 
 
@@ -1150,7 +1363,7 @@ class StateStore:
     def load(self) -> dict[str, Item]:
         try:
             raw = json.loads(self.path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+        except (OSError, ValueError, RecursionError):
             return {}
         if not isinstance(raw, dict):
             return {}
@@ -1171,7 +1384,7 @@ class StateStore:
             try:
                 value.setdefault("url", key)
                 items[value["url"]] = Item.from_dict(value)
-            except (KeyError, TypeError, ValueError):
+            except (KeyError, TypeError, ValueError, OverflowError):   # az utóbbi: Infinity
                 continue
         return items
 
@@ -1211,7 +1424,9 @@ class StateStore:
         egyszerre sztringgé alakítása.
         """
         saved_at = json.dumps(time.strftime("%Y-%m-%dT%H:%M:%S"))
-        with tmp.open("w", encoding="utf-8", buffering=FILE_BUFFER, newline="\n") as fh:
+        # A kódolhatatlan jel (magányos helyettesítő) JSON-jelölésként kerül a fájlba.
+        with tmp.open("w", encoding="utf-8", errors="backslashreplace",
+                      buffering=FILE_BUFFER, newline="\n") as fh:
             fh.write(f'{{"version":{STATE_VERSION},"saved_at":{saved_at},"items":{{')
             for start in range(0, len(pillanatkep), STATE_BATCH):
                 adag = {item.url: item.as_dict()
@@ -1253,16 +1468,19 @@ class DownloadManager:
         self.store = StateStore(self.outdir)
         self._client = client
         self._owns_client = client is None
+        self._client_lock = threading.Lock()   # az első használatkor több szál is kérheti
         self._lock = threading.Lock()          # a lista és a munkasor szerkezete
         self._totals_lock = threading.Lock()   # csak a könyvelés: adagonként hívjuk
         self._stop = threading.Event()
         self._resume = threading.Event()
         self._resume.set()
         self._worker: threading.Thread | None = None
+        self._busy = False                # fut-e letöltés (lásd running)
         self._todo: deque[Item] = deque()
         self._pool: list[threading.Thread] = []
         self._active = 0                  # épp élő munkásszálak száma
-        self._used_paths: set[str] = set()
+        self._used_paths: set[str] = set()   # kiosztott fájlnevek, kisbetűvel
+        self._used_dirs: set[str] = set()    # és az azokhoz kellő mappák
         self._made_dirs: set[Path] = set()   # amit már létrehoztunk (lásd _ensure_dir)
         self._speed = 0.0                 # bájt/mp, exponenciálisan simítva
         self._speed_mark = (time.monotonic(), 0)
@@ -1272,9 +1490,10 @@ class DownloadManager:
     # -- életciklus -------------------------------------------------------
     @property
     def client(self) -> httpx.Client:
-        if self._client is None:
-            self._client = make_client(self.threads)
-        return self._client
+        with self._client_lock:
+            if self._client is None:
+                self._client = make_client(self.threads)
+            return self._client
 
     def close(self) -> None:
         self.stop()
@@ -1287,19 +1506,24 @@ class DownloadManager:
 
     # -- állapot ----------------------------------------------------------
     def load_state(self) -> None:
-        """Korábbi állapot betöltése; a lemez tartalma a mérvadó."""
+        """Korábbi állapot betöltése; a lemez tartalma a mérvadó.
+
+        Futó letöltés közben nem használható: a munkásszálak a régi elemeket írnák
+        tovább, a lista és az összesítő pedig már az újakat mutatná.
+        """
+        if self.running:
+            raise RuntimeError("Előbb állítsd le a letöltést.")
         self.items = self.store.load()
         # Egyetlen végigjárás: a névütközés-nyilvántartás és a lemez állapota is
         # itt készül el. Húszezer elemnél a két külön ciklus fölösleges kör volt.
-        used: set[str] = set()
+        self._used_paths, self._used_dirs = set(), set()
         unsafe: list[Item] = []
         for item in self.items.values():
             if not is_safe_relpath(item.path):
                 unsafe.append(item)
                 continue
-            used.add(item.path.casefold())
+            self._reserve(item.path)
             self._sync_with_disk(item)
-        self._used_paths = used
         for item in unsafe:                  # ritka eset: a címből új utat képzünk
             log.warning("Az állapotfájl célkönyvtáron kívüli utat tartalmaz, "
                         "újraképezve: %s", item.path)
@@ -1365,20 +1589,49 @@ class DownloadManager:
 
         Az ütközést kis- és nagybetűre érzéketlenül vizsgáljuk, mert a Windows
         fájlrendszere sem tesz köztük különbséget: az ``A.PDF`` és az ``a.pdf``
-        ott ugyanaz a fájl lenne.
+        ott ugyanaz a fájl lenne. Ütközés az is, ha ugyanazon a néven fájl és mappa
+        is kellene (``/docs`` és ``/docs/a.pdf``).
         """
-        rel = fit_path(self.outdir, url_to_relpath(url))
+        rel = fit_path(self.outdir, self._free_dirs(url_to_relpath(url)))
         # Mindig "/" az elválasztó, Windowson is: így a célmappa a benne lévő
         # állapotfájllal együtt átvihető másik rendszerre. A Windows a "/"-t
         # ugyanúgy elfogadja útvonal-elválasztónak, mint a visszaperjelet.
         key = rel.as_posix()
-        if key.casefold() not in self._used_paths:
-            self._used_paths.add(key.casefold())
-            return key
-        alt = fit_path(self.outdir,
-                       rel.with_name(f"{rel.stem}_{_short_hash(url)}{rel.suffix}")).as_posix()
-        self._used_paths.add(alt.casefold())
-        return alt
+        if self._is_taken(key):
+            key = fit_path(self.outdir, rel.with_name(
+                f"{rel.stem}_{_short_hash(url)}{rel.suffix}")).as_posix()
+        self._reserve(key)
+        return key
+
+    def _is_taken(self, key: str) -> bool:
+        """Foglalt-e a név: fájlé, mappáé vagy egy másik fájl ``.part`` darabjáé."""
+        key = key.casefold()
+        return (key in self._used_paths or key in self._used_dirs
+                or f"{key}.part" in self._used_paths
+                or key.removesuffix(".part") in self._used_paths)
+
+    def _reserve(self, key: str) -> None:
+        """Egy fájlnév és a szülőmappái foglaltként megjegyezve."""
+        key = key.casefold()
+        self._used_paths.add(key)
+        parent = key.rpartition("/")[0]
+        while parent and parent not in self._used_dirs:   # az ismert mappa szülei is ismertek
+            self._used_dirs.add(parent)
+            parent = parent.rpartition("/")[0]
+
+    def _free_dirs(self, rel: Path) -> Path:
+        """Ha egy szülőmappa nevén már fájl van, a mappa kap megkülönböztető jelet.
+
+        A jel a mappa útjából képződik, így az oda tartozó összes fájl egy helyre kerül.
+        """
+        if rel.parent.as_posix().casefold() in self._used_dirs:
+            return rel                       # a gyakori eset: a mappa már bevált
+        parent = Path()
+        for name in rel.parts[:-1]:
+            here = parent / name
+            taken = here.as_posix().casefold() in self._used_paths
+            parent = parent / f"{name}_{_short_hash(here.as_posix())}" if taken else here
+        return parent / rel.name
 
     def add_urls(self, urls: Iterable[str], *, labels: dict[str, str] | None = None,
                  selected: bool = True) -> int:
@@ -1418,12 +1671,20 @@ class DownloadManager:
                 item = self.items.get(url)
                 if item is not None:
                     self._select(item, value)
+                    if value:          # kifejezett kérés: az Indítás rákérdezhet
+                        item.fresh = False
         self.store.mark_dirty()
 
     # -- vezérlés ---------------------------------------------------------
     @property
     def running(self) -> bool:
-        return self._worker is not None and self._worker.is_alive()
+        """Fut-e letöltés. A "finished" esemény kiküldésekor már hamis.
+
+        A szál életjele ehhez nem elég: az esemény után még él egy pillanatig, és
+        ha a felület épp ekkor kérdezi meg, a zárszöveg helyére a haladás kerülne,
+        egy azonnali újraindítás pedig nem indítana semmit.
+        """
+        return self._busy
 
     @property
     def paused(self) -> bool:
@@ -1435,6 +1696,7 @@ class DownloadManager:
             return False
         self._stop.clear()
         self._resume.set()
+        self._busy = True
         self._worker = threading.Thread(target=self._run, name="downloader", daemon=True)
         self._worker.start()
         return True
@@ -1494,40 +1756,51 @@ class DownloadManager:
 
     def _worker_loop(self) -> None:
         """Egy munkásszál: sorra veszi a hátralévő fájlokat, amíg van dolga."""
-        while True:
-            with self._lock:
-                surplus = self._active > self.threads      # időközben csökkent a szálszám
-                item = (self._todo.popleft()
-                        if not surplus and not self._stop.is_set() and self._todo else None)
-                if item is None:
-                    self._active -= 1                      # visszavonulás
-                    return
-            self._download(item)
+        while (item := self._next_item()) is not None:
+            try:
+                self._download(item)
+            except Exception as exc:     # pl. lezárt kimenet a naplósor kiírásakor
+                log.warning("Váratlan hiba (%s): %s", item.path, brief(exc))
+
+    def _next_item(self) -> Item | None:
+        """A sor következő eleme; None, ha a szálnak vissza kell vonulnia."""
+        with self._lock:
+            while (self._todo and not self._stop.is_set()
+                   and self._active <= self.threads):      # időközben csökkenhet a szálszám
+                item = self._todo.popleft()
+                if item.selected:                  # várakozás közben kivehették a pipáját
+                    return item
+            self._active -= 1
+            return None
 
     def _run(self) -> None:
-        with self._lock:
-            self._todo = deque(self.pending())
-            self._pool = []
-            self._active = 0
-            pending = len(self._todo)
-        if not pending:
-            self.on_event("log", "Nincs letöltendő fájl.")
-            self.on_event("finished", None)
-            return
-        self.on_event("log", f"{pending} fájl letöltése {self.threads} szálon...")
-        self._speed_mark = (time.monotonic(), self.totals.bytes_done)
-        threading.Thread(target=self._autosave, daemon=True).start()
         try:
+            with self._lock:
+                self._todo = deque(self.pending())
+                self._pool = []
+                self._active = 0
+                pending = len(self._todo)
+                self._made_dirs.clear()            # a lemezről közben törölhettek mappát
+            if not pending:
+                self.on_event("log", "Nincs letöltendő fájl.")
+                return
+            self.on_event("log", f"{pending} fájl letöltése {self.threads} szálon...")
+            self._speed_mark = (time.monotonic(), self.totals.bytes_done)
+            threading.Thread(target=self._autosave, daemon=True).start()
             while not self._stop.is_set():
                 self._scale_workers()
                 with self._lock:
                     finished = not self._todo and self._active == 0
                 if finished or self._stop.wait(SUPERVISOR_TICK):
                     break
-            for worker in list(self._pool):        # a futó fájlok befejezése/leállása
-                worker.join(timeout=30)
+            # A futó fájlok befejezése vagy leállása. Időkorlát nélkül: egy itt hagyott
+            # szál a következő indításnál ugyanabba a .part fájlba írna, mint az új. A
+            # várakozást a HTTP-kliens saját időkorlátai úgyis lezárják.
+            for worker in list(self._pool):
+                worker.join()
         finally:
             self.store.save(self.items, force=True)
+            self._busy = False
             self.on_event("finished", None)
 
     def _autosave_interval(self) -> float:
@@ -1555,14 +1828,17 @@ class DownloadManager:
         """A fájl mérete a szerveren, HEAD kéréssel. None, ha nem deríthető ki."""
         try:
             resp = self.client.head(url, headers={"Accept-Encoding": "identity"}, timeout=15.0)
-        except httpx.HTTPError:
+        except (httpx.HTTPError, httpx.InvalidURL):
             return None
-        if resp.status_code >= HTTP_BAD_REQUEST:
+        if resp.status_code not in HTTP_CONTENT:
             return None
-        if resp.headers.get("content-encoding", "identity").lower() not in ("", "identity"):
+        encoding = resp.headers.get("content-encoding", "")
+        if encoding.lower() not in ("", "identity") and not stored_compressed(url, encoding):
             return None                       # tömörített válasz: a hossz nem összevethető
         length = resp.headers.get("content-length", "")
-        return int(length) if length.isdigit() else None
+        # A HEAD-re küldött nulla legtöbbször nem üres fájlt jelent, csak azt, hogy a
+        # kiszolgáló a törzs nélküli válasz hosszát írta oda.
+        return int(length) or None if length.isdecimal() else None
 
     def is_intact(self, item: Item) -> bool:
         """Megvan-e már a fájl épen. Csak akkor kérdezi meg a szervert, ha muszáj.
@@ -1575,39 +1851,79 @@ class DownloadManager:
         if item.total and size == item.total:
             return True                       # a hossz már igazolt
         remote = self._remote_size(item.url)
-        if remote is None:                    # nem ellenőrizhető -> épnek vesszük
-            self._set_total(item, item.total or size)
-            return True
+        if remote is None:                    # most nem ellenőrizhető
+            return self._trust_unverified(item, size)
         if remote == size:
             self._set_total(item, remote)
             return True
         return False
+
+    def _trust_unverified(self, item: Item, size: int) -> bool:
+        """Elfogadható-e a meglévő fájl, ha a szerver nem mond méretet.
+
+        Ha a méret korábbról ismert, és nem egyezik, a fájl csonka vagy régi; ha
+        nem ismert, nincs mihez mérni: épnek vesszük, nem piszkáljuk.
+        """
+        if item.total and item.total != size:
+            return False
+        self._set_total(item, size)
+        return True
 
     def classify_existing(self, items: Iterable[Item],
                           on_each: Callable[[Item, bool], None] | None = None,
                           stop: threading.Event | None = None) -> int:
         """A meglévő fájlok épségének párhuzamos ellenőrzése. Az épek számát adja vissza.
 
+        A "Meglévő fájl" beállítást követi: kihagyásnál mindet elfogadja (a szervert
+        meg sem kérdezi), újratöltésnél egyiket sem.
+
         Csak azokat nézi, amelyek tényleg ott vannak a lemezen, így a hálózatot
         egyáltalán nem terheli, ha még semmi sincs letöltve. A ``stop`` jelzésre
         a hátralévő fájlokat már meg sem kérdezi: a felület "Átvizsgálás
         megszakítása" gombja így tényleg az egész sort leállítja, nem csak a
-        bejárást.
+        bejárást. Az így kimaradókról az ``on_each`` nem kap ítéletet: attól, hogy
+        nem néztük meg, egy fájl még nem sérült.
         """
-        present = [i for i in items if disk_size(self.outdir / i.path) is not None]
+        present: list[Item] = []
+        for item in items:
+            if disk_size(self.outdir / item.path) is not None:
+                present.append(item)
+            else:
+                self.reset_missing(item)
         if not present:
             return 0
 
-        def one(item: Item) -> bool:
-            return False if stop is not None and stop.is_set() else self.is_intact(item)
+        def one(item: Item) -> bool | None:
+            if stop is not None and stop.is_set():
+                return None
+            if self.existing in (Existing.SKIP, Existing.REDOWNLOAD):
+                return self.existing == Existing.SKIP
+            return self.is_intact(item)
 
         workers = min(self.threads, len(present))
         with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="check") as pool:
             verdicts = list(pool.map(one, present))
         if on_each is not None:
             for item, verdict in zip(present, verdicts, strict=True):
-                on_each(item, verdict)
-        return sum(verdicts)
+                if verdict is not None:
+                    on_each(item, verdict)
+        return sum(verdict is True for verdict in verdicts)
+
+    def reset_missing(self, item: Item) -> bool:
+        """Igaz, ha a késznek tudott fájl eltűnt a lemezről: ismét letöltendő.
+
+        Menet közben is törölhetik vagy áthelyezhetik; enélkül a listában "kész"
+        maradna, és az Indítás egy nem létező fájl felülírására kérdezne rá.
+        """
+        if (item.status not in (Status.DONE, Status.CHECK)
+                or disk_size(self.outdir / item.path) is not None):
+            return False
+        self._set_status(item, Status.PENDING)
+        self._set_done(item, 0)
+        item.fresh = False
+        self.store.mark_dirty()
+        self._emit(item)
+        return True
 
     def reset_state(self) -> None:
         """A letöltési állapot elfelejtése: a lista kiürül, az állapotfájl törlődik.
@@ -1621,6 +1937,7 @@ class DownloadManager:
         with self._lock:
             self.items.clear()
             self._used_paths.clear()
+            self._used_dirs.clear()
             self._made_dirs.clear()
             self._todo.clear()
         with self._totals_lock:
@@ -1661,7 +1978,8 @@ class DownloadManager:
         """Ép, meglévő fájl: késznek jelöljük és levesszük a pipát."""
         size = disk_size(self.outdir / item.path)
         self._set_done(item, item.done if size is None else size)
-        self._set_total(item, item.total or item.done)
+        if self.existing != Existing.SKIP:    # kihagyásnál a méretet semmi sem igazolta
+            self._set_total(item, item.total or item.done)
         self._set_status(item, Status.DONE)
         self._set_selected(item, False)
         item.force = False
@@ -1696,14 +2014,14 @@ class DownloadManager:
         if self.existing == Existing.SKIP:
             return True
         remote = self._remote_size(item.url)
-        if remote is None:                    # nem ellenőrizhető -> nem piszkáljuk
-            self._set_total(item, item.total or size)
+        if remote is None and self._trust_unverified(item, size):
             return True
         if remote == size:
             self._set_total(item, remote)
             return True
-        self.on_event("log", f"Eltérő méret ({human(size)} a lemezen, {human(remote)} a "
-                             f"szerveren), újratöltés: {item.path}")
+        self.on_event("log", f"Eltérő méret ({human(size)} a lemezen, "
+                             f"{human(remote or item.total)} a szerveren), "
+                             f"újratöltés: {item.path}")
         return False
 
     def _ensure_dir(self, path: Path) -> None:
@@ -1726,17 +2044,23 @@ class DownloadManager:
             self._gate()
             self._ensure_dir(dest.parent)
             meglevo = disk_size(dest)
-            if meglevo is not None:
-                if self._accept_existing(item, meglevo):
-                    self._finish(item, dest, meglevo)
-                    return
-                part.unlink(missing_ok=True)  # a régi fájl a helyén marad, amíg az új el nem készül
-            for attempt in range(1, MAX_RETRIES + 1):
+            if meglevo is not None and self._accept_existing(item, meglevo):
+                self._finish(item, dest, meglevo)
+                return
+            # Újratöltésnél a régi fájl a helyén marad, amíg az új el nem készül, és a
+            # korábbi .part is: ha közben más lett a fájl, azt az If-Range kiszűri.
+            attempt, best = 0, disk_size(part) or 0
+            while True:
                 try:
                     self._attempt(item, dest, part)
                     return
                 except Retryable as exc:
-                    if attempt == MAX_RETRIES:
+                    # Akadozó kapcsolatnál, amíg minden próbálkozás előrébb jut, a
+                    # számláló újraindul: a korlát az elakadásra való, nem a fájl méretére.
+                    size = disk_size(part) or 0
+                    attempt = 1 if size > best else attempt + 1
+                    best = max(best, size)
+                    if attempt >= MAX_RETRIES:
                         raise
                     delay = exc.wait if exc.wait is not None else min(2 ** attempt, 15)
                     self.on_event("log", f"Újrapróbálkozás {attempt}/{MAX_RETRIES - 1} "
@@ -1770,41 +2094,40 @@ class DownloadManager:
             # így nem adódik hozzá a saját exponenciális szünet is (a kiszolgáló
             # kért 30 másodperce után jött még 2-4-8), és a naplóban is a valódi
             # várakozás jelenik meg.
-            wait = resp.headers.get("retry-after", "")
-            raise Retryable(f"HTTP {resp.status_code}",
-                            min(int(wait), MAX_RETRY_AFTER) if wait.isdigit() else None)
-        if resp.status_code >= HTTP_BAD_REQUEST:
+            raise Retryable(f"HTTP {resp.status_code}", retry_after(resp))
+        if resp.status_code not in HTTP_CONTENT:
             raise DownloadError(f"HTTP {resp.status_code} {resp.reason_phrase}")
         return False
 
-    def _write_stream(self, resp: httpx.Response, item: Item, part: Path, mode: str) -> None:
-        """A válasz testének kiírása, közben szünet/leállítás figyelése."""
+    def _write_stream(self, resp: httpx.Response, item: Item, part: Path, mode: str,
+                      raw: bool = False) -> None:
+        """A válasz testének kiírása, közben szünet/leállítás figyelése.
+
+        ``raw``: a tömörített bájtok érintetlenül kellenek (lásd ``stored_compressed``).
+        """
         # A ciklus indulásától mérünk: nullától indítva az ELSŐ adag mindig
         # azonnali fsync-et váltott ki (a monotonic óra ekkor már bőven 5 fölött
         # jár), vagyis minden fájl elején volt egy fölösleges lemezre-írás.
         last_flush = time.monotonic()
         last_ui = 0.0                     # a felület viszont rögtön mutassa a kezdést
-        try:
-            with part.open(mode, buffering=FILE_BUFFER) as fh:
-                # amint érkezik: így megszakításkor sem vész el a haladás
-                for chunk in resp.iter_bytes():
-                    self._gate()
-                    fh.write(chunk)
-                    self._set_done(item, item.done + len(chunk))
-                    now = time.monotonic()
-                    # ">=", nem ">": a Windows monotonic órája Python 3.12-ig
-                    # 15,6 ms-onként lép, tehát egy gyors fájlnál a különbség
-                    # végig pontosan 0,0 - a nullára állított FLUSH_SECONDS
-                    # ("minden darab után ürítsd") így sosem teljesült volna.
-                    if now - last_flush >= FLUSH_SECONDS:
-                        last_flush = now
-                        fh.flush()          # a Python pufferéből az operációs rendszerhez
-                        os.fsync(fh.fileno())   # onnan a lemezre: áramszünet is túlélhető
-                    if now - last_ui > UI_ITEM_THROTTLE:
-                        last_ui = now
-                        self._emit(item)
-        except httpx.HTTPError as exc:      # félbeszakadt kapcsolat
-            raise Retryable(brief(exc)) from exc
+        with part.open(mode, buffering=FILE_BUFFER) as fh:
+            # amint érkezik: így megszakításkor sem vész el a haladás
+            for chunk in resp.iter_raw() if raw else resp.iter_bytes():
+                self._gate()
+                fh.write(chunk)
+                self._set_done(item, item.done + len(chunk))
+                now = time.monotonic()
+                # ">=", nem ">": a Windows monotonic órája Python 3.12-ig
+                # 15,6 ms-onként lép, tehát egy gyors fájlnál a különbség
+                # végig pontosan 0,0 - a nullára állított FLUSH_SECONDS
+                # ("minden darab után ürítsd") így sosem teljesült volna.
+                if now - last_flush >= FLUSH_SECONDS:
+                    last_flush = now
+                    fh.flush()              # a Python pufferéből az operációs rendszerhez
+                    os.fsync(fh.fileno())   # onnan a lemezre: áramszünet is túlélhető
+                if now - last_ui > UI_ITEM_THROTTLE:
+                    last_ui = now
+                    self._emit(item)
 
     def _attempt(self, item: Item, dest: Path, part: Path) -> None:
         if not item.resumable:            # korábban kiderült: nem folytatható
@@ -1816,52 +2139,78 @@ class DownloadManager:
         headers = {"Accept-Encoding": "identity"}
         if done:
             headers["Range"] = f"bytes={done}-"
-            if item.validator:
+            if item.validator and not item.validator.startswith("W/"):
                 headers["If-Range"] = item.validator  # változott fájl -> teljes újratöltés
 
+        # A kérés a "with" soránál megy ki, tehát a kapcsolódás hibája is itt jön elő.
         try:
-            stream = self.client.stream("GET", item.url, headers=headers)
-        except httpx.HTTPError as exc:
+            with self.client.stream("GET", item.url, headers=headers) as resp:
+                if self._check_status(resp, item, dest, part, done):
+                    return
+                self._receive(resp, item, part, done)
+        except (httpx.UnsupportedProtocol, httpx.TooManyRedirects, httpx.InvalidURL) as exc:
+            raise DownloadError(brief(exc)) from exc
+        except httpx.HTTPError as exc:      # nincs kapcsolat, vagy félbeszakadt
+            if "CERTIFICATE_VERIFY_FAILED" in str(exc):   # ezen a várakozás sem segít
+                raise DownloadError(brief(exc)) from exc
             raise Retryable(brief(exc)) from exc
-
-        with stream as resp:
-            if self._check_status(resp, item, dest, part, done):
-                return
-
-            plan = plan_write(resp, done)
-            if plan is None:
-                # Nem azt a tartományt kaptuk, amit kértünk: a .part nem
-                # folytatható biztonságosan, a következő kísérlet elölről kezd.
-                item.resumable = False
-                raise Retryable("a kiszolgáló más tartományt küldött, mint amit kértünk")
-            if plan.restart and done:
-                self.on_event("log", "A szerver nem támogatja a folytatást, "
-                                     f"újratöltés: {item.path}")
-            item.resumable = plan.resumable
-            item.validator = resp.headers.get("etag") or resp.headers.get("last-modified")
-            self._set_total(item, plan.total)
-            self._set_done(item, plan.offset)
-            self._set_status(item, Status.RUNNING)
-            item.error = ""
-            self._emit(item)
-
-            self._write_stream(resp, item, part, plan.mode)
-            total = plan.total
-
-            if total and item.done != total:
-                raise Retryable(f"csonka válasz ({item.done}/{total} bájt)")
 
         atomic_replace(part, dest)
         self._finish(item, dest)
 
-    def _finish(self, item: Item, dest: Path, size: int | None = None) -> None:
-        if size is None:
-            size = disk_size(dest)
+    def _receive(self, resp: httpx.Response, item: Item, part: Path, done: int) -> None:
+        """Egy válasz törzsének átvétele a ``.part`` fájlba, a folytatás eldöntésével."""
+        raw = stored_compressed(item.url, resp.headers.get("content-encoding", ""))
+        plan = plan_write(resp, done, raw)
+        if plan is None:
+            # Nem azt a tartományt kaptuk, amit kértünk: a .part nem
+            # folytatható biztonságosan, a következő kísérlet elölről kezd.
+            item.resumable = False
+            raise Retryable("a kiszolgáló más tartományt küldött, mint amit kértünk")
+        if not plan.restart and done and self._part_outdated(resp, item, part, plan.total):
+            part.unlink(missing_ok=True)
+            item.validator = None
+            raise Retryable("a fájl megváltozott a szerveren, elölről kezdem", 0.0)
+        if plan.restart and done:
+            self.on_event("log", "A szerver nem folytatja a letöltést (nem támogatja, vagy "
+                                 f"megváltozott a fájl), újratöltés: {item.path}")
+        item.resumable = plan.resumable
+        if plan.restart or not done or not item.validator:
+            item.validator = pick_validator(resp.headers)   # folytatásnál marad az eredeti
+        self._set_total(item, plan.total)
+        self._set_done(item, plan.offset)
+        self._set_status(item, Status.RUNNING)
+        item.error = ""
+        self._emit(item)
+
+        self._write_stream(resp, item, part, plan.mode, raw)
+        if plan.total and item.done != plan.total:
+            raise Retryable(f"csonka válasz ({item.done}/{plan.total} bájt)")
+
+    @staticmethod
+    def _part_outdated(resp: httpx.Response, item: Item, part: Path, total: int) -> bool:
+        """A fájl egy másik változatához tartozik-e a ``.part``, mint a kapott darab.
+
+        Az ``If-Range`` ezt csak akkor szűri ki, ha van erős azonosítónk, és a
+        kiszolgáló figyel is rá. Enélkül két változat darabjai állnának össze.
+        """
+        if item.total and total and total != item.total:
+            return True
+        if item.validator:
+            return validator_changed(resp, item.validator)
+        return newer_on_server(resp, part)
+
+    def _finish(self, item: Item, dest: Path, kept: int | None = None) -> None:
+        """Kész elem. A ``kept`` a meglévő, elfogadott fájl mérete; a most letöltöttnél
+        üres, ilyenkor a lemezen lévő méret a fájl végleges mérete is."""
+        size = disk_size(dest) if kept is None else kept
         if size is not None:
+            if kept is None:
+                self._set_total(item, size)
             self._set_done(item, size)
-            self._set_total(item, item.total or size)
         self._set_status(item, Status.DONE)
         item.force = False
+        item.fresh = True
         item.error = ""
         self.store.mark_dirty()
         self._emit(item)
@@ -1993,13 +2342,16 @@ def run_cli(args: argparse.Namespace) -> int:
     manager = DownloadManager(outdir, args.threads, on_event=_cli_event, client=client,
                               existing=args.meglevo)
     interrupted = False
+    scan_ok = True
     try:
         manager.load_state()
         if args.url:
-            _cli_scan(args, client, manager, wanted)
+            scan_ok = _cli_scan(args, client, manager, wanted)
         manager.start()
         while manager.running:
             time.sleep(1)
+            if not _on_terminal():         # fájlba irányítva csak a naplósorok kellenek
+                continue
             totals = manager.totals
             print(f"\r{totals.done_files}/{totals.files} kész | "
                   f"{human(totals.bytes_done)}/{human(totals.bytes_total)} | "
@@ -2019,15 +2371,23 @@ def run_cli(args: argparse.Namespace) -> int:
         log.error("HIBA %s - %s", item.path, item.error)
     if interrupted:
         return EXIT_INTERRUPTED
-    return 1 if errors else 0
+    return 1 if errors or not scan_ok else 0
 
 
 EXIT_INTERRUPTED: Final = 130          # a shellek szokása: 128 + SIGINT
 
 
+def _on_terminal() -> bool:
+    return bool(sys.stdout is not None and sys.stdout.isatty())
+
+
 def _cli_scan(args: argparse.Namespace, client: httpx.Client,
-              manager: DownloadManager, wanted: set[str]) -> None:
-    """Parancssori átvizsgálás: a szűrőnek megfelelő találatok felvétele."""
+              manager: DownloadManager, wanted: set[str]) -> bool:
+    """Parancssori átvizsgálás: a szűrőnek megfelelő találatok felvétele.
+
+    Hamis, ha már a kezdőoldal sem volt elérhető: ezt a kilépési kódnak is jeleznie
+    kell, különben egy ütemezett futtatás évekig "sikeres" maradna egy megszűnt címre.
+    """
     cfg = ScanConfig(root=args.url, depth=args.depth,
                      same_host=not args.any_host, respect_robots=not args.ignore_robots,
                      stop_on_robots_error=args.robots_5xx_stop)
@@ -2040,7 +2400,15 @@ def _cli_scan(args: argparse.Namespace, client: httpx.Client,
     labels = {url: name for name, urls in groups.items() for url in urls}
     picked = [url for name in chosen for url in groups[name]]
     manager.add_urls(picked, labels=labels)
-    log.info("Letöltendő fájlok: %d", len(picked))
+    manager.set_selected(picked, True)     # amiről a felületen levették a pipát, az is kell
+    if manager.existing == Existing.REDOWNLOAD:
+        for url in picked:
+            manager.mark_for_redownload(manager.items[url])
+    waiting = sum(manager.items[url].status != Status.DONE for url in picked)
+    log.info("Letöltendő fájlok: %d (már megvan: %d)", waiting, len(picked) - waiting)
+    if found.failed:
+        log.error("Az átvizsgálás nem járt eredménnyel, az oka fent olvasható: %s", args.url)
+    return not found.failed
 
 
 def _int_range(low: int, high: int) -> Callable[[str], int]:
@@ -2058,15 +2426,19 @@ def _int_range(low: int, high: int) -> Callable[[str], int]:
 
 def _http_url(text: str) -> str:
     """argparse-típus: http(s) cím, ahogy a felület is megköveteli."""
-    if not text.startswith(("http://", "https://")):
-        raise argparse.ArgumentTypeError(f"http:// vagy https:// kezdetű cím kell: {text!r}")
-    return text
+    if not is_valid_url(text.strip()):
+        raise argparse.ArgumentTypeError(
+            f"http:// vagy https:// kezdetű, teljes cím kell: {text!r}")
+    return text.strip()
 
 
 def _cli_event(kind: str, payload: object) -> None:
     if kind == "log":
         note(str(payload))                   # ugyanez a sor a naplófájlba is
-        print("\r" + str(payload).ljust(78))
+        # Terminálon a haladássort írjuk felül, ezért kell a sor eleje és a feltöltés. A
+        # lezárt kimenet ("... | head -1") a letöltést nem állíthatja meg.
+        with suppress(OSError, ValueError):
+            print("\r" + str(payload).ljust(78) if _on_terminal() else str(payload), flush=True)
 
 
 def main(argv: list[str] | None = None) -> int:

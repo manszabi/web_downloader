@@ -387,6 +387,29 @@ check("a httpx-et telepíti", "httpx" in text)
 check("tkinter meglétét is nézi", "tkinter" in text)
 check("hibánál nem csukódik be azonnal", "pause" in text)
 
+# A viselkedes csak igazi Windowson probalhato ki: ott a szkript tenyleg lefut egy
+# olyan .venv mellett, amelynek az alap-Pythonjat idokozben eltavolitottak.
+if sys.platform == "win32":
+    mappa = TMP / "letolto (1)"              # a bongeszok igy nevezik at a masodik letoltest
+    shutil.rmtree(mappa, ignore_errors=True)
+    (mappa / "csonk").mkdir(parents=True)
+    subprocess.run([sys.executable, "-m", "venv", "--without-pip", str(mappa / ".venv")], check=True)
+    cfg = mappa / ".venv" / "pyvenv.cfg"
+    cfg.write_text("home = C:\\nincs\\ilyen\nexecutable = C:\\nincs\\ilyen\\python.exe\n",
+                   encoding="utf-8")
+    shutil.copy(bat, mappa)
+    (mappa / "letolto_gui.py").write_text("", encoding="utf-8")
+    (mappa / "letolto.py").write_text("import sys; print('PREFIX=' + sys.prefix)", encoding="utf-8")
+    (mappa / "csonk" / "httpx.py").write_text("", encoding="utf-8")   # ne kelljen halozat
+    kesz = subprocess.run(["cmd", "/d", "/c", ".\\inditas.bat"], cwd=mappa,
+                          stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                          errors="replace", timeout=300, check=False,
+                          env={**os.environ, "PYTHONPATH": str(mappa / "csonk")})
+    prefix = kesz.stdout.partition("PREFIX=")[2].partition("\n")[0].strip()
+    check("a hasznalhatatlan .venv-et ujraepiti, es onnan indul",
+          kesz.returncode == 0 and prefix and os.path.samefile(prefix, mappa / ".venv"),
+          f"kod {kesz.returncode}: {kesz.stdout[-600:]} {kesz.stderr[-300:]}")
+
 # --------------------------------------------------------------- 10. utvonalkezeles
 print("\n--- 10. Útvonalkezelési szokások ---")
 check("nincs beégetett '/' elválasztó az útvonalépítésben",
