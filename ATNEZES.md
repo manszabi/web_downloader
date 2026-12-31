@@ -108,6 +108,6 @@ A változtatásokat így tudod egyben megnézni:
 | ruff, szigorú mypy | hibátlan |
 | `inditas.bat` | Wine alatt: eltűnt alap-Python, félbemaradt `.venv`, első és második indítás |
 | Hibás HTML régi Pythonnal | 3.11.9 és 3.12.10 alatt is lefuttatva |
-| GitHub CI (Linux + Windows, Python 3.11 és 3.14) | a feltöltés után fut le, az eredménye a branch mellett látszik |
+| GitHub CI (Linux + Windows, Python 3.11 és 3.14, ruff, mypy) | mind az 5 feladat sikeres (`0b3b5a0`) |
 
 **Amit nem tudtam kipróbálni:** valódi Windowson a kézi használatot, valódi weboldalakat (a tesztek saját, szándékosan rosszul viselkedő kiszolgálóval mennek), és a több gigabájtos letöltést.
